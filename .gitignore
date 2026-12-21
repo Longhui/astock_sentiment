@@ -1,0 +1,19 @@
+# 本地配置与凭据
+.mail.env
+
+# 运行缓存 / 数据 / 日志 / 输出产物
+_cache_intraday/
+_cache_opening/
+intraday_lake/
+logs/
+__pycache__/
+*.pyc
+*.log
+*.eml
+选股结果*.csv
+选股结果*.md
+能量评分构成_*.csv
+情绪日报_*.md
+情绪面板_*.csv
+开盘情绪_*.md
+趋势能量_*.md
