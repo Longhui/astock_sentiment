@@ -4,12 +4,12 @@
 
 | 任务名 | 触发时间 | 星期限制 | 包装脚本 | 执行脚本 | 日志 |
 |---|---|---|---|---|---|
-| `StockScreenerDaily830` | 08:30 | 周二~周六（去掉周日、周一） | `run_screener_daily.ps1` | `stock_screener.py`（带 `--with-energy` 等全部参数） | `logs\screener_YYYYMMDD.log` |
+| `StockScreenerDaily830` | 07:00 | 周二~周六（去掉周日、周一） | `run_screener_daily.ps1` | `stock_screener.py`（带 `--with-energy` 等全部参数） | `logs\screener_YYYYMMDD.log` |
 | `OpeningSentimentDaily` | 09:30 / 09:45 / 10:05 / 14:30（4 个触发器） | 周一~周五（去掉周六、周日） | `run_opening_daily.ps1` | `opening_sentiment.py` | `logs\opening_YYYYMMDD.log` |
 | `FetchIntradayDaily2100` | 21:00（每日） | 无 | `run_fetch_intraday_daily.ps1` | `fetch_intraday.py --minute-source auto` | `logs\fetch_intraday_YYYYMMDD.log` |
 | `MarketSentimentDaily1930` | 21:30 | 周一~周五（去掉周六、周日） | `run_sentiment_daily.ps1` | `market_sentiment.py` | `logs\sentiment_YYYYMMDD.log` |
 
-每日流水线顺序：`21:00 fetch_intraday` → `21:30 market_sentiment`（消费刚入库的 `limit_events` / `minute_bars`）；次日 `08:30 stock_screener` → `09:30/09:45/10:05/14:30 opening_sentiment`（开盘速报对照前一晚情绪日报的预判）。
+每日流水线顺序：`21:00 fetch_intraday` → `21:30 market_sentiment`（消费刚入库的 `limit_events` / `minute_bars`）；次日 `07:00 stock_screener` → `09:30/09:45/10:05/14:30 opening_sentiment`（开盘速报对照前一晚情绪日报的预判）。
 
 ## 二、节假日跳过（两层保护）
 

@@ -7,7 +7,7 @@
 
 | 脚本 | 作用 | 运行时间（Windows 计划任务） | 详细说明 |
 |---|---|---|---|
-| `stock_screener.py` | **选股**：120 日高点 + 台阶向上 + 站上 MA60 + 爬坡 R² + 换手 + 评分 + 市值过滤，可叠加趋势能量评级排序，邮件推送 | 周二~周六 08:30（`StockScreenerDaily830`） | [docs/stock_screener.md](docs/stock_screener.md) |
+| `stock_screener.py` | **选股**：120 日高点 + 台阶向上 + 站上 MA60 + 爬坡 R² + 换手 + 评分 + 市值过滤，可叠加趋势能量评级排序，邮件推送 | 周二~周六 07:00（`StockScreenerDaily830`） | [docs/stock_screener.md](docs/stock_screener.md) |
 | `stock_energy.py` | **个股趋势能量**：均线 × 量价 × K线 六维打分，0–100 分 → 强/偏强/中性/偏弱/弱 | 作为库被 `stock_screener.py --with-energy` 调用，也可单独跑 | [docs/stock_energy.md](docs/stock_energy.md) |
 | `opening_sentiment.py` | **开盘情绪速报（9:25–10:30）**：昨日涨停/连板/高标的开盘溢价、一字/核按钮、实时涨跌停对比、预案验证 | 周一~周五 09:30 / 09:45 / 10:05 / 14:30（`OpeningSentimentDaily`） | [docs/opening_sentiment.md](docs/opening_sentiment.md) |
 | `market_sentiment.py` | **大盘短线情绪日报**：涨停/跌停/炸板/连板/晋级率/溢价/成交额六维仪表盘 + 情绪周期阶段 + 尾盘分时信号 + 次日预案 | 周一~周五 21:30（`MarketSentimentDaily1930`） | [docs/market_sentiment.md](docs/market_sentiment.md) |
@@ -108,7 +108,7 @@ astock_sentiment/
 
 | 任务名 | 触发 | 运行内容 | 周末/节假日 |
 |---|---|---|---|
-| `StockScreenerDaily830` | 周二~周六 08:30 | 选股 + 能量评级排序 + 邮件 | 周末不触发；节假日 `is_trading=False` 跳过 |
+| `StockScreenerDaily830` | 周二~周六 07:00 | 选股 + 能量评级排序 + 邮件 | 周末不触发；节假日 `is_trading=False` 跳过 |
 | `OpeningSentimentDaily` | 周一~周五 09:30 / 09:45 / 10:05 / 14:30 | 开盘情绪速报 + 邮件 | 周末不触发；节假日跳过 |
 | `FetchIntradayDaily2100` | 每日 21:00 | 三池 + 候选池 1m 线入库 | 节假日跳过（周几不限制） |
 | `MarketSentimentDaily1930` | 周一~周五 21:30 | 情绪日报 + 邮件 | 周末不触发；节假日跳过 |

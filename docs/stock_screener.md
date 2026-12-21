@@ -79,4 +79,4 @@ score = 0.45 × ratio_250high                    # 距 N 日高点百分比（�
 ## 八、定时任务
 
 - `StockScreenerDaily830`：`run_screener_daily.ps1` → `py stock_screener.py --high-window 120 --c3-mode stair --c3-tolerance 0.01 --r2-min 0.3 --r2-window 30 --ma60-slope-min -0.3 --min-turnover 3 --max-turnover 0 --min-score 70 --min-mv 50 --max-mv 200 --with-energy --energy-support-window 30`
-- 触发：**周二~周六 08:30**（去掉周日、周一）；法定节假日通过 `trading_calendar.is_trading=False` 自动跳过（不跑不发信）。
+- 触发：**周二~周六 07:00**（去掉周日、周一）；法定节假日通过 `trading_calendar.is_trading=False` 自动跳过（不跑不发信）。
