@@ -24,7 +24,7 @@
                               │ 21:00                         │ 读取
                     fetch_intraday.py ◄── 东财三池 / 1m线       │
                                                              │
-  08:30  stock_screener.py ──调用──► stock_energy.py          │
+  07:00  stock_screener.py ──调用──► stock_energy.py          │
          └─ 选股候选 → 能量评级排序 → 邮件（附件 CSV × 2）      │
   09:30/09:45/10:05/14:30  opening_sentiment.py ── 腾讯实时快照 + 东财实时三池 ──► 邮件
   21:30  market_sentiment.py ── 日线 + limit_events + minute_bars ──► 邮件
