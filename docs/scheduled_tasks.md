@@ -5,17 +5,17 @@
 | 任务名 | 触发时间 | 星期限制 | 包装脚本 | 执行脚本 | 日志 |
 |---|---|---|---|---|---|
 | `StockScreenerDaily830` | 07:00 | 周二~周六（去掉周日、周一） | `run_screener_daily.ps1` | `stock_screener.py`（带 `--with-energy` 等全部参数） | `logs\screener_YYYYMMDD.log` |
-| `OpeningSentimentDaily` | 09:30 / 09:45 / 10:05 / 14:30（4 个触发器） | 周一~周五（去掉周六、周日） | `run_opening_daily.ps1` | `opening_sentiment.py` | `logs\opening_YYYYMMDD.log` |
+| `OpeningSentimentDaily` | 09:45 / 10:05 / 14:30（3 个触发器） | 周一~周五（去掉周六、周日） | `run_opening_daily.ps1` | `opening_sentiment.py` | `logs\opening_YYYYMMDD.log` |
 | `FetchIntradayDaily2100` | 21:00（每日） | 无 | `run_fetch_intraday_daily.ps1` | `fetch_intraday.py --minute-source auto` | `logs\fetch_intraday_YYYYMMDD.log` |
 | `MarketSentimentDaily1930` | 21:30 | 周一~周五（去掉周六、周日） | `run_sentiment_daily.ps1` | `market_sentiment.py` | `logs\sentiment_YYYYMMDD.log` |
 
-每日流水线顺序：`21:00 fetch_intraday` → `21:30 market_sentiment`（消费刚入库的 `limit_events` / `minute_bars`）；次日 `07:00 stock_screener` → `09:30/09:45/10:05/14:30 opening_sentiment`（开盘速报对照前一晚情绪日报的预判）。
+每日流水线顺序：`21:00 fetch_intraday` → `21:30 market_sentiment`（消费刚入库的 `limit_events` / `minute_bars`）；次日 `07:00 stock_screener` → `09:45/10:05/14:30 opening_sentiment`（开盘速报对照前一晚情绪日报的预判）。
 
 ## 二、节假日跳过（两层保护）
 
 1. **计划任务层**：三个任务使用 `Weekly` 触发器 + `DaysOfWeek` 掩码去掉周末：
    - `StockScreenerDaily830`：`DaysOfWeek = 124`（周二 4 + 周三 8 + 周四 16 + 周五 32 + 周六 64）
-   - `OpeningSentimentDaily` 四个触发器：`DaysOfWeek = 62`（周一 2 + 周二 4 + 周三 8 + 周四 16 + 周五 32）
+   - `OpeningSentimentDaily` 三个触发器：`DaysOfWeek = 62`（周一 2 + 周二 4 + 周三 8 + 周四 16 + 周五 32）
    - `MarketSentimentDaily1930`：`DaysOfWeek = 62`
 2. **脚本层**：四个脚本在未显式指定 `--asof` / `--date` 时都会查数据湖 `trading_calendar` 当天的 `is_trading`；为 `False`（法定节假日）时打印"非交易日（休市），跳过…"并直接退出，**不请求网络、不写数据、不发邮件**。手动传 `--asof` / `--date` 不拦截。
 
