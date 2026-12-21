@@ -89,4 +89,4 @@ python opening_sentiment.py --email-preview --outdir reports   # 只生成 .eml 
 - 主要参数：`--db`、`--date`、`--cache-dir`、`--no-cache`、`--delay 0.35`、`--retries 3`、`--outdir`、`--no-file`，以及邮件参数（`--email/--no-email/--email-preview/--to/--subject/--smtp-*/--mail-env`）。
 - 输出：`开盘情绪_<date>_<HHMM>.md`（+ 终端打印）。
 - 邮件：主题 `开盘情绪速报 <date> <HH:MM>：偏暖|偏冷|中性`；正文为报告的 Markdown→HTML + 纯文本（无附件）；默认 `.mail.env` 有凭据就自动发送。
-- 定时任务 `OpeningSentimentDaily`：`run_opening_daily.ps1` → `py opening_sentiment.py`；**每周一~周五 09:30 / 09:45 / 10:05** 三个触发器（去掉周六、周日），法定节假日自动跳过。
+- 定时任务 `OpeningSentimentDaily`：`run_opening_daily.ps1` → `py opening_sentiment.py`；**每周一~周五 09:30 / 09:45 / 10:05 / 10:30** 四个触发器（去掉周六、周日），法定节假日自动跳过。
