@@ -56,6 +56,8 @@ score = 15% × 成交额分        # np.interp(0.7,1.0,1.2,1.5,1.8 → 0,30,70,9
 
 ## 六、尾盘分时信号（可选，自动启用）
 
+> 容错：若 `minute_bars` / `limit_events` 视图被数据湖刷新重置为空，`compute_tail_signals` 会自动回退直读本地 `intraday_lake/<table>/*.parquet`。
+
 当 `minute_bars` 当日有 1 分钟数据时（`--intraday auto` 默认；`off` 关闭），读取 `minute_bars`（1m）+ `limit_events`（封板资金/首封时间/开板次数）计算尾盘 14:30–15:00 信号：
 
 - **14:30 封板家数 → 收盘封板家数**；

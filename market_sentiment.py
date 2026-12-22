@@ -274,12 +274,33 @@ def compute_tail_signals(con, iso: str, day_df: pd.DataFrame, prev_m: dict | Non
                          tail_start: str = "14:30") -> dict | None:
     """基于 minute_bars(1m) + limit_events 计算尾盘 14:30 后的分时信号。
     当日无分钟数据时返回 None（上层退回日线代理）。"""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    def _lake_source(name: str) -> str:
+        """优先数据湖视图；若为空（可能被数据湖刷新重置成占位视图）→ 回退直读 intraday_lake parquet。"""
+        try:
+            n = con.execute(
+                f"select count(*) from {name} where trade_date = CAST(? AS DATE)", [iso]
+            ).fetchone()[0]
+            if n and n > 0:
+                return name
+        except Exception:  # noqa: BLE001
+            pass
+        d = os.path.join(base_dir, "intraday_lake", name)
+        if os.path.isdir(d) and any(f.endswith(".parquet") for f in os.listdir(d)):
+            glob = os.path.join(d, "*.parquet").replace("\\", "/")
+            return f"read_parquet('{glob}', union_by_name = true)"
+        return name
+
+    mb_src = _lake_source("minute_bars")
+    le_src = _lake_source("limit_events")
     try:
-        mb = con.execute(
-            "select symbol, bar_time, high, low, close, volume, amount, source "
-            "from minute_bars where trade_date = CAST(? AS DATE) and frequency = '1m' "
-            "order by symbol, bar_time", [iso]
-        ).fetchdf()
+        mb = con.execute(f"""
+            select symbol, bar_time, high, low, close, volume, amount, source
+            from {mb_src}
+            where trade_date = CAST(? AS DATE) and frequency = '1m'
+            order by symbol, bar_time
+        """, [iso]).fetchdf()
     except Exception:  # noqa: BLE001
         return None
     if mb is None or len(mb) == 0:
@@ -287,11 +308,11 @@ def compute_tail_signals(con, iso: str, day_df: pd.DataFrame, prev_m: dict | Non
     mb["bar_time"] = pd.to_datetime(mb["bar_time"])
 
     try:
-        le = con.execute(
-            "select symbol, limit_type, seal_amount, amount_at_limit, first_limit_time, "
-            "last_limit_time, open_count, consecutive_limits "
-            "from limit_events where trade_date = CAST(? AS DATE)", [iso]
-        ).fetchdf()
+        le = con.execute(f"""
+            select symbol, limit_type, seal_amount, amount_at_limit, first_limit_time,
+                   last_limit_time, open_count, consecutive_limits
+            from {le_src} where trade_date = CAST(? AS DATE)
+        """, [iso]).fetchdf()
     except Exception:  # noqa: BLE001
         le = None
 

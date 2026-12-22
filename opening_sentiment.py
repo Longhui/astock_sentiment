@@ -300,23 +300,37 @@ def main() -> int:
             return 0
     except Exception:  # noqa: BLE001
         pass
+    # 数据湖刷新可能把 limit_events 占位视图重置为空 → 回退直接读本地 intraday_lake parquet
+    le_src = "limit_events"
+    try:
+        _n = con.execute(
+            "select count(*) from limit_events where trade_date < CAST(? AS DATE)", [target]
+        ).fetchone()[0]
+    except Exception:  # noqa: BLE001
+        _n = 0
+    if not _n:
+        _pq_dir = os.path.join(SCRIPT_DIR, "intraday_lake", "limit_events")
+        if os.path.isdir(_pq_dir) and any(f.endswith(".parquet") for f in os.listdir(_pq_dir)):
+            _glob = os.path.join(_pq_dir, "*.parquet").replace("\\", "/")
+            le_src = f"read_parquet('{_glob}', union_by_name = true)"
+            log(f"limit_events 视图为空（可能被数据湖刷新重置），回退直读 parquet：{_glob}")
     prev_day = con.execute(
-        "select max(trade_date) from limit_events where trade_date < CAST(? AS DATE)", [target]
+        f"select max(trade_date) from {le_src} where trade_date < CAST(? AS DATE)", [target]
     ).fetchone()[0]
     if prev_day is None:
         print("limit_events 中没有上一交易日数据，无法计算开盘溢价")
         return 1
     prev_day = str(prev_day)
-    prev_df = con.execute("""
+    prev_df = con.execute(f"""
         select symbol, consecutive_limits, seal_amount, first_limit_time
-        from limit_events
+        from {le_src}
         where trade_date = CAST(? AS DATE) and limit_type = '涨停'
     """, [prev_day]).fetchdf()
     if len(prev_df) == 0:
         print(f"{prev_day} 无涨停数据")
         return 1
-    prev_dt_n = con.execute("""
-        select count(*) from limit_events
+    prev_dt_n = con.execute(f"""
+        select count(*) from {le_src}
         where trade_date = CAST(? AS DATE) and limit_type = '跌停'
     """, [prev_day]).fetchone()[0]
     con.close()
