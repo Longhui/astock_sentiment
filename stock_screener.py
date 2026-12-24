@@ -305,11 +305,11 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
             hist_txt = (f"{hist_label} {int(r['hist7_count'])}次  " if has_hist else "")
             text.append(
                 f"{i:>2}. {r['symbol']} {r['name']}  收盘 {r['close']:.2f}  "
-                f"{mv_txt}距{high_window}日高点 {r['ratio_250high']:.1f}%  高于MA60 {r['close_vs_ma60']:+.1f}%  "
+                f"{mv_txt}{hist_txt}距{high_window}日高点 {r['ratio_250high']:.1f}%  高于MA60 {r['close_vs_ma60']:+.1f}%  "
                 f"R² {r['r2_60d']:.2f}  反弹高点 {int(r['pivot_n'])} 个  "
                 f"最大回调 {r['max_pullback']:.1f}%  "
                 f"多头排列{'✅' if r['ma_bull'] else '❌'}（均线分 {r['ma_score']:.0f}）  "
-                f"{tr_txt}{en_txt}{hist_txt}"
+                f"{tr_txt}{en_txt}"
             )
     else:
         text.append("本期没有股票同时满足四个条件。")
@@ -321,11 +321,12 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
         '<th style="padding:6px 10px;text-align:left;font-weight:600;'
         'white-space:nowrap;border-bottom:1px solid #d1d5db">'
         f"{h}</th>"
-        for h in ["#", "代码", "名称", "收盘", "总市值(亿)", f"距{high_window}日高点", "高于MA60",
-                  "MA10/20/30/60", "多头排列", "均线分", "换手(20日/趋势/分)",
-                  "R²(60日)", "反弹高点数", "最大回调"]
-        + (["能量分", "能量评级"] if has_energy else [])
-        + ([hist_label] if has_hist else [])
+        for h in (["#", "代码", "名称", "收盘", "总市值(亿)"]
+                  + ([hist_label] if has_hist else [])
+                  + [f"距{high_window}日高点", "高于MA60",
+                     "MA10/20/30/60", "多头排列", "均线分", "换手(20日/趋势/分)",
+                     "R²(60日)", "反弹高点数", "最大回调"]
+                  + (["能量分", "能量评级"] if has_energy else []))
     )
     body_html = []
     for i, (_, r) in enumerate(res.iterrows(), 1):
@@ -335,17 +336,18 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
         else:
             tr_txt = "-"
         cells = [str(i), escape(str(r["symbol"])), escape(str(r["name"])),
-                 f"{r['close']:.2f}", mv_txt, f"{r['ratio_250high']:.1f}%",
-                 f"{r['close_vs_ma60']:+.1f}%",
-                 f"{r['ma10']:.2f}/{r['ma20']:.2f}/{r['ma30']:.2f}/{r['ma60']:.2f}",
-                 ("✅" if r["ma_bull"] else "❌"), f"{r['ma_score']:.0f}",
-                 tr_txt, f"{r['r2_60d']:.2f}",
-                 str(int(r["pivot_n"])), f"{r['max_pullback']:.1f}%"]
+                 f"{r['close']:.2f}", mv_txt]
+        if has_hist:
+            cells.append(str(int(r["hist7_count"])))
+        cells += [f"{r['ratio_250high']:.1f}%",
+                  f"{r['close_vs_ma60']:+.1f}%",
+                  f"{r['ma10']:.2f}/{r['ma20']:.2f}/{r['ma30']:.2f}/{r['ma60']:.2f}",
+                  ("✅" if r["ma_bull"] else "❌"), f"{r['ma_score']:.0f}",
+                  tr_txt, f"{r['r2_60d']:.2f}",
+                  str(int(r["pivot_n"])), f"{r['max_pullback']:.1f}%"]
         if has_energy:
             es = f"{r['energy_score']:.0f}" if pd.notna(r.get("energy_score")) else "-"
             cells += [es, str(r.get("energy_grade", "-"))]
-        if has_hist:
-            cells.append(str(int(r["hist7_count"])))
         body_html.append("<tr>" + "".join(
             '<td style="padding:6px 10px;border-bottom:1px solid #e5e7eb;'
             f'white-space:nowrap">{c}</td>'
