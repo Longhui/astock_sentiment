@@ -75,6 +75,7 @@ score = 0.45 × ratio_250high                    # 距 N 日高点百分比（�
 - `选股结果_<asof>.csv` / `.md`：按综合评分排序的入选名单（全量列：symbol,name,close,total_mv,ratio_250high,close_vs_ma60,ma10/20/30/60,ma_bull,ma_score,avg_turnover,turn_trend_pct,turn_score,ma60_slope_20d,slope_60d_pct,r2_60d,pivot_n,max_pullback,pivot_highs,score,last_date）。
 - `选股结果_能量排序_<asof>.csv` / `.md`、`能量评分构成_<asof>.csv`：启用 `--with-energy` 时生成。
 - 邮件：主题 `爬坡选股结果 <asof>：N 只（能量排序）`；HTML 表格 + 纯文本 + 能量判断规则段落 + 2 个 CSV 附件。
+- 邮件新增 **近 N 日入选** 列（默认近 7 个交易日，含当日）：脚本每次运行把当日入选写入 `选中历史.csv`（trade_date, symbol, name, score），统计近 7 个交易日内该股入选次数并在邮件正文/HTML 表格与 `选股结果_能量排序_<asof>.csv` 中加 `hist7_count` 列（`--history-file` / `--hist-window` 可调）。
 
 ## 八、定时任务
 

@@ -80,6 +80,42 @@ def pivot_highs(values: np.ndarray, order: int = 3) -> list[int]:
     return out
 
 
+def update_selection_history(path: str, asof: str, res: pd.DataFrame) -> pd.DataFrame:
+    """把当日入选名单写入/覆盖到历史文件（trade_date, symbol, name, score）。"""
+    cols = ["trade_date", "symbol", "name", "score"]
+    hist = None
+    if os.path.exists(path):
+        try:
+            hist = pd.read_csv(path, dtype={"symbol": str})
+        except Exception:  # noqa: BLE001
+            hist = None
+    if hist is None or hist.empty or "trade_date" not in hist.columns:
+        hist = pd.DataFrame(columns=cols)
+    hist["trade_date"] = hist["trade_date"].astype(str)
+    hist["symbol"] = hist["symbol"].astype(str)
+    hist = hist[hist["trade_date"] != asof]
+    new = res[["symbol", "name", "score"]].copy()
+    new["symbol"] = new["symbol"].astype(str)
+    new["trade_date"] = asof
+    hist = pd.concat([hist, new[cols]], ignore_index=True)
+    hist = hist.drop_duplicates(subset=["trade_date", "symbol"], keep="last")
+    hist = hist.sort_values(["trade_date", "symbol"])
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    hist.to_csv(path, index=False, encoding="utf-8-sig")
+    return hist
+
+
+def recent_selection_counts(con, hist: pd.DataFrame, asof: str, window: int = 7) -> dict[str, int]:
+    """统计近 window 个交易日（含 asof）每只股票在历史中出现的次数。"""
+    dates = [str(r[0]) for r in con.execute(f"""
+        select distinct trade_date from daily_bars_adj
+        where trade_date <= CAST(? AS DATE) order by trade_date desc limit {int(window)}
+    """, [asof]).fetchall()]
+    h = hist[hist["trade_date"].isin(dates)]
+    cnt = h.groupby("symbol")["trade_date"].nunique()
+    return {str(k): int(v) for k, v in cnt.items()}
+
+
 def analyze_symbol(closes: np.ndarray, highs: np.ndarray, lows: np.ndarray,
                    swing_window: int, min_pivots: int, min_pullback: float,
                    r2_min: float, c3_mode: str = "strict",
@@ -213,10 +249,12 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
                        mv_desc: str = "", min_turnover: float = 0.0,
                        turnover_window: int = 20, max_turnover: float = 0.0,
                        attachments: list[tuple[str, str]] | None = None,
-                       energy_support_window: int = 30) -> EmailMessage:
+                       energy_support_window: int = 30, hist_window: int = 7) -> EmailMessage:
     """把选股结果组装成 HTML + 纯文本邮件，附带 CSV/MD。"""
     n = len(res)
     has_energy = "energy_grade" in res.columns
+    has_hist = "hist7_count" in res.columns
+    hist_label = f"近{hist_window}日入选"
     subject = f"{subject_prefix}爬坡选股结果 {asof}：{n} 只"
     if has_energy:
         subject += "（能量排序）"
@@ -264,13 +302,14 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
             tr_txt = (f"换手 {r['avg_turnover']:.1f}%(趋势 {r['turn_trend_pct']:+.1f}%/日, 分 {r['turn_score']:.0f})  "
                       if pd.notna(r.get("avg_turnover")) else "")
             en_txt = (f"能量 {r['energy_score']:.0f}分·{r['energy_grade']}  " if has_energy and pd.notna(r.get("energy_score")) else "")
+            hist_txt = (f"{hist_label} {int(r['hist7_count'])}次  " if has_hist else "")
             text.append(
                 f"{i:>2}. {r['symbol']} {r['name']}  收盘 {r['close']:.2f}  "
                 f"{mv_txt}距{high_window}日高点 {r['ratio_250high']:.1f}%  高于MA60 {r['close_vs_ma60']:+.1f}%  "
                 f"R² {r['r2_60d']:.2f}  反弹高点 {int(r['pivot_n'])} 个  "
                 f"最大回调 {r['max_pullback']:.1f}%  "
                 f"多头排列{'✅' if r['ma_bull'] else '❌'}（均线分 {r['ma_score']:.0f}）  "
-                f"{tr_txt}{en_txt}"
+                f"{tr_txt}{en_txt}{hist_txt}"
             )
     else:
         text.append("本期没有股票同时满足四个条件。")
@@ -286,6 +325,7 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
                   "MA10/20/30/60", "多头排列", "均线分", "换手(20日/趋势/分)",
                   "R²(60日)", "反弹高点数", "最大回调"]
         + (["能量分", "能量评级"] if has_energy else [])
+        + ([hist_label] if has_hist else [])
     )
     body_html = []
     for i, (_, r) in enumerate(res.iterrows(), 1):
@@ -304,12 +344,14 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
         if has_energy:
             es = f"{r['energy_score']:.0f}" if pd.notna(r.get("energy_score")) else "-"
             cells += [es, str(r.get("energy_grade", "-"))]
+        if has_hist:
+            cells.append(str(int(r["hist7_count"])))
         body_html.append("<tr>" + "".join(
             '<td style="padding:6px 10px;border-bottom:1px solid #e5e7eb;'
             f'white-space:nowrap">{c}</td>'
             for c in cells) + "</tr>")
     if not body_html:
-        colsp = 16 if has_energy else 14
+        colsp = 14 + (2 if has_energy else 0) + (1 if has_hist else 0)
         body_html.append(f'<tr><td colspan="{colsp}" style="padding:10px;color:#6b7280">'
                          "本期没有股票同时满足四个条件。</td></tr>")
     rules_html = ""
@@ -340,6 +382,7 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
         "完整结果见附件；评分为距高点、R²、偏离 MA60、MA60 斜率与多头排列分（MA10&gt;MA20&gt;MA30&gt;MA60 "
         "完整多头 +4，相邻均线关系各 +2，满分 10）与换手趋势分（近 20 日换手率回归相对斜率×2.5，0–10）之和。"
         + ("能量分/评级来自 stock_energy 趋势能量判断（均线环境×量价×K线×回踩承接）。" if has_energy else "")
+        + (f"{hist_label}=最近 {hist_window} 个交易日（含当日）被选股脚本选中的次数。" if has_hist else "")
         + "价格为前复权收盘价，仅供研究参考，不构成投资建议。</p>"
         "</body></html>"
     )
@@ -389,7 +432,7 @@ def handle_email(args, asof: str, res: pd.DataFrame, stats: dict, sample: int,
                                  sender, recipients or ["me@example.com"], subject_prefix,
                                  args.high_window, args.min_score, _mv_desc(args),
                                  args.min_turnover, args.turnover_window, args.max_turnover,
-                                 attachments, getattr(args, "energy_support_window", 30))
+                                 attachments, getattr(args, "energy_support_window", 30), getattr(args, "hist_window", 7))
         eml_path = os.path.join(args.outdir, f"邮件预览_{asof}.eml")
         with open(eml_path, "wb") as f:
             f.write(msg.as_bytes())
@@ -408,7 +451,7 @@ def handle_email(args, asof: str, res: pd.DataFrame, stats: dict, sample: int,
                              formataddr(("爬坡选股助手", smtp_user)),
                              recipients, subject_prefix, args.high_window, args.min_score,
                              _mv_desc(args), args.min_turnover, args.turnover_window, args.max_turnover,
-                             attachments, getattr(args, "energy_support_window", 30))
+                             attachments, getattr(args, "energy_support_window", 30), getattr(args, "hist_window", 7))
     try:
         send_email(msg, smtp_host, smtp_port, smtp_user, smtp_pass)
     except Exception as exc:  # noqa: BLE001 - 网络/认证错误都需提示给用户
@@ -570,6 +613,10 @@ def main() -> int:
                     help="对入选股调用 stock_energy 计算趋势能量评分/评级，并按能量由强到弱排序另存文件")
     ap.add_argument("--energy-support-window", type=int, default=30,
                     help="能量判断的「回踩承接」回溯窗口（交易日，默认 30）")
+    ap.add_argument("--history-file", default=os.path.join(
+                        os.path.dirname(os.path.abspath(__file__)), "选中历史.csv"),
+                    help="入选历史文件（默认脚本目录 选中历史.csv）；用于统计近 N 日入选次数")
+    ap.add_argument("--hist-window", type=int, default=7, help="近 N 个交易日入选次数（默认 7，邮件列）")
     ap.add_argument("--exclude-st", action="store_true", help="排除 ST/*ST")
     ap.add_argument("--top", type=int, default=50, help="报告展示前 N 只")
     ap.add_argument("--outdir", default=".", help="输出目录")
@@ -837,6 +884,24 @@ def main() -> int:
             email_attachments = [(ecsv, "csv"), (ebcsv, "csv")]
         except Exception as exc:  # noqa: BLE001
             print(f"能量评级计算失败（忽略）：{exc!r}")
+
+    # 近 N 日入选次数（含当日）：更新选中历史 → 统计 → 写入邮件结果 / 能量排序 CSV 附件
+    try:
+        hist = update_selection_history(args.history_file, asof, res)
+        cnt_map = recent_selection_counts(con, hist, asof, args.hist_window)
+        email_res = email_res.copy()
+        email_res["hist7_count"] = email_res["symbol"].map(cnt_map).fillna(0).astype(int)
+        print(f"近 {args.hist_window} 日入选次数已计算（历史文件 {args.history_file}，累计 {len(hist)} 条记录）")
+        if args.with_energy and email_csv and os.path.exists(email_csv):
+            try:
+                edf = pd.read_csv(email_csv, dtype={"symbol": str})
+                edf["hist7_count"] = edf["symbol"].map(cnt_map).fillna(0).astype(int)
+                edf.to_csv(email_csv, index=False, encoding="utf-8-sig")
+            except Exception as exc:  # noqa: BLE001
+                print(f"向能量排序 CSV 附加近{args.hist_window}日入选列失败（忽略）：{exc!r}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"近 {args.hist_window} 日入选次数计算失败（忽略）：{exc!r}")
+
     if args.no_email:
         return 0
     return handle_email(args, asof, email_res, stats, df.symbol.nunique(), email_csv, email_md,
