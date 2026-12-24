@@ -601,7 +601,8 @@ def main() -> int:
                 return 0
         except Exception:  # noqa: BLE001
             pass
-    latest = args.asof or con.execute("select max(trade_date) from daily_bars_adj").fetchone()[0]
+    latest = args.asof or str(con.execute("select max(trade_date) from daily_bars_adj").fetchone()[0])
+    latest = str(latest)[:10]  # 统一为 YYYY-MM-DD 字符串（--asof 显式传入时也一致）
     print(f"db={args.db}\nasof={latest}")
 
     df = con.execute(f"""
@@ -659,7 +660,7 @@ def main() -> int:
     tw = args.turnover_window
     for symbol, g in df.groupby("symbol", sort=False):
         g = g.sort_values("trade_date")
-        if g["trade_date"].iloc[-1].date() != latest:
+        if str(g["trade_date"].iloc[-1].date()) != latest:
             continue  # 停牌/无最新数据
         closes = g["close"].to_numpy(dtype=float)
         highs = g["high"].to_numpy(dtype=float)
