@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """盘后拉取东财「涨停/炸板/跌停股池」+「候选池 1 分钟线」，写入 CNE 数据湖
-（limit_events、minute_bars 两张表），带限速、重试与本地缓存。
+（limit_events、minute_bars 两张表），并回填当日选股结果 screener_results 的涨跌情况，
+带限速、重试与本地缓存。
 
 数据源（东方财富公开接口，非官方，可能限频/改字段）：
   - 涨停股池  https://push2ex.eastmoney.com/getTopicZTPool
@@ -19,7 +20,10 @@
   --force 强制重新抓取。
 
 写库为幂等操作：按 trade_date 覆盖本地 parquet 快照（intraday_lake/<table>/trade_date=YYYY-MM-DD.parquet），
-并把数据湖 cnequity.duckdb 中的占位空视图 limit_events / minute_bars 替换为读取这些 parquet 的视图。
+并把数据湖 cnequity.duckdb 中的占位空视图 limit_events / minute_bars 替换为读取这些 parquet 的视图
+（LAKE_TABLES 还包含 screener_results / market_sentiment_daily，由其它脚本写入快照）。
+选股表现回填：读 screener_results（trade_date=当日，由 stock_screener 写入）→ 用 daily_bars 算昨日收盘到
+今日的 open_pct / chg_pct、用 limit_events 定涨停/炸板/跌停状态 → 写回当日快照。
 
 用法：
   python fetch_intraday.py                    # 默认今天；若今天非交易日自动退回最近交易日
@@ -32,6 +36,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import random
 import re
@@ -69,6 +74,13 @@ LIMIT_EVENT_COLS = [
 MINUTE_COLS = [
     "symbol", "trade_date", "bar_time", "frequency", "open", "high", "low",
     "close", "volume", "amount", "source", "data_version", "fetched_at",
+]
+# 数据湖里由 intraday_lake/*.parquet 支撑的四张表
+LAKE_TABLES = ("limit_events", "minute_bars", "screener_results", "market_sentiment_daily")
+# screener_results 的当日表现列（由 update_screener_performance 回填）
+SCREENER_PERF_COLS = [
+    "perf_open", "perf_high", "perf_low", "perf_close", "perf_pc",
+    "open_pct", "chg_pct", "status", "perf_updated_at",
 ]
 
 
@@ -110,6 +122,15 @@ def parse_ymd(s: str) -> str:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         return s
     raise SystemExit(f"日期格式错误：{s}（请用 YYYYMMDD 或 YYYY-MM-DD）")
+
+
+def limit_ratio(symbol: str, name: str) -> float:
+    """按板块/是否 ST 返回涨跌停幅度（口径同 market_sentiment.limit_ratio）。"""
+    if symbol.startswith(("300", "301", "688", "689")):
+        return 0.20
+    if symbol.startswith(("8", "920", "4")):
+        return 0.30
+    return 0.05 if "ST" in str(name).upper() else 0.10
 
 
 def resolve_trade_date(con, date_arg: str | None) -> str:
@@ -290,12 +311,13 @@ def save_table_snapshot(df: pd.DataFrame, store_dir: str, table: str, iso: str) 
     return path
 
 
-def ensure_lake_views(con, store_dir: str) -> None:
+def ensure_lake_views(con, store_dir: str, tables: tuple[str, ...] = LAKE_TABLES) -> None:
     """把数据湖 cnequity.duckdb 里的占位空视图 limit_events / minute_bars
-    替换为读取本地 parquet（intraday_lake/<table>/*.parquet）的视图。
+    替换为读取本地 parquet（intraday_lake/<table>/*.parquet）的视图；
+    screener_results 无占位视图，首次写入快照后直接新建视图。
     只替换「WHERE false」占位视图或本脚本创建的视图；遇到其他定义不覆盖。"""
     norm_store = store_dir.replace("\\", "/")
-    for name in ("limit_events", "minute_bars"):
+    for name in tables:
         tdir = os.path.join(store_dir, name)
         if not os.path.isdir(tdir) or not any(f.endswith(".parquet") for f in os.listdir(tdir)):
             log(f"跳过视图注册 {name}：{tdir} 暂无 parquet")
@@ -526,6 +548,135 @@ def write_minute_bars(con, df: pd.DataFrame, iso: str, store_dir: str) -> int:
     return len(out)
 
 
+def _table_source(con, store_dir: str, table: str, iso: str) -> str:
+    """返回 iso 当日数据的可查询源：优先数据湖视图（当日有数据），
+    为空/视图不存在时回退直读本地 intraday_lake/<table> parquet。"""
+    try:
+        n = con.execute(
+            f"select count(*) from {table} where trade_date = CAST(? AS DATE)", [iso]
+        ).fetchone()[0]
+        if n and n > 0:
+            return table
+    except Exception:  # noqa: BLE001
+        pass
+    p = os.path.join(store_dir, table, f"trade_date={iso}.parquet")
+    if os.path.exists(p):
+        return f"read_parquet('{p.replace(os.sep, '/')}')"
+    d = os.path.join(store_dir, table)
+    if os.path.isdir(d) and any(f.endswith(".parquet") for f in os.listdir(d)):
+        glob_p = os.path.join(d, "*.parquet").replace("\\", "/")
+        return f"read_parquet('{glob_p}', union_by_name = true)"
+    return table
+
+
+def update_screener_performance(con, iso: str, store_dir: str) -> int:
+    """盘后回填当日选股结果（screener_results，trade_date=iso）的涨跌情况：
+    自 daily_bars 取当日行情算 open_pct/chg_pct，自 limit_events 取涨停/炸板/跌停状态，
+    合并后写回 intraday_lake/screener_results/trade_date=<iso>.parquet（保留全部选股列，幂等覆盖）。"""
+    src = _table_source(con, store_dir, "screener_results", iso)
+    try:
+        sel = con.execute(
+            f"select * from {src} where trade_date = CAST(? AS DATE)", [iso]
+        ).fetchdf()
+    except Exception as exc:  # noqa: BLE001
+        log(f"读取 screener_results[{iso}] 失败（跳过选股涨幅回填）：{exc!r}")
+        return 0
+    if sel is None or len(sel) == 0:
+        log(f"screener_results 无 {iso} 选股记录，跳过选股涨幅回填")
+        return 0
+    sel["symbol"] = sel["symbol"].astype(str)
+
+    try:
+        bars = con.execute(
+            "select symbol, open, high, low, close, pre_close from daily_bars "
+            "where trade_date = CAST(? AS DATE)", [iso],
+        ).fetchdf()
+    except Exception as exc:  # noqa: BLE001
+        log(f"读取 daily_bars[{iso}] 失败（跳过选股涨幅回填）：{exc!r}")
+        return 0
+    if bars is None or len(bars) == 0:
+        log(f"警告：daily_bars 暂无 {iso} 行情，选股涨幅未回填（可稍后重跑 fetch_intraday.py --date {iso.replace('-', '')}）")
+        return 0
+    bars["symbol"] = bars["symbol"].astype(str)
+    bars = bars.drop_duplicates("symbol").set_index("symbol")
+    if bars["pre_close"].isna().any():
+        prev = con.execute(
+            "select symbol, close from daily_bars "
+            "where trade_date = (select max(trade_date) from daily_bars where trade_date < CAST(? AS DATE))",
+            [iso],
+        ).fetchdf()
+        prev_map = dict(zip(prev["symbol"].astype(str), prev["close"]))
+        bars["pre_close"] = bars["pre_close"].fillna(pd.Series(prev_map))
+
+    status_map: dict[str, str] = {}
+    le_src = _table_source(con, store_dir, "limit_events", iso)
+    try:
+        for sy, lt in con.execute(
+            f"select symbol, limit_type from {le_src} where trade_date = CAST(? AS DATE)", [iso]
+        ).fetchall():
+            status_map.setdefault(str(sy), str(lt or ""))
+    except Exception as exc:  # noqa: BLE001
+        log(f"读取 limit_events[{iso}] 失败（选股状态留空）：{exc!r}")
+
+    out = sel.drop(columns=[c for c in SCREENER_PERF_COLS if c in sel.columns])
+    b = bars.reset_index()[["symbol", "open", "high", "low", "close", "pre_close"]].rename(
+        columns={"open": "perf_open", "high": "perf_high", "low": "perf_low",
+                 "close": "perf_close", "pre_close": "perf_pc"})
+    out = out.merge(b, on="symbol", how="left")
+    out["open_pct"] = (out["perf_open"] / out["perf_pc"] - 1.0) * 100.0
+    out["chg_pct"] = (out["perf_close"] / out["perf_pc"] - 1.0) * 100.0
+    out["status"] = out["symbol"].map(status_map).fillna("—")
+    no_bar = out["perf_close"].isna()
+    out.loc[no_bar, "status"] = "停牌"
+    if not status_map and len(out):
+        # limit_events 当日无记录（历史日无三池快照 / 抓取失败）→ 用 daily_bars 按涨跌停价口径推导状态
+        try:
+            fb = con.execute(
+                "select b.symbol, i.list_date from daily_bars b "
+                "left join instruments i on i.symbol = b.symbol "
+                "where b.trade_date = CAST(? AS DATE)", [iso],
+            ).fetchdf()
+            ld_map = {str(s): v for s, v in zip(fb["symbol"], pd.to_datetime(fb["list_date"], errors="coerce"))}
+            day_ts = pd.Timestamp(iso)
+            eps = 0.005
+            n_stat = 0
+            for i, r in out[~no_bar].iterrows():
+                ld = ld_map.get(str(r["symbol"]))
+                if ld is not None and pd.notna(ld) and (day_ts - ld).days <= 10:
+                    continue  # 新股上市 10 个自然日内不计涨跌停
+                lp = limit_ratio(str(r["symbol"]), str(r.get("name") or ""))
+                pc = float(r["perf_pc"])
+                up = math.floor(pc * (1 + lp) * 100 + 0.5) / 100.0
+                dn = math.floor(pc * (1 - lp) * 100 + 0.5) / 100.0
+                cl = float(r["perf_close"])
+                hi = float(r["perf_high"]) if pd.notna(r.get("perf_high")) else float("nan")
+                st = "—"
+                if abs(cl - up) < eps:
+                    st = "涨停"
+                elif abs(cl - dn) < eps:
+                    st = "跌停"
+                elif pd.notna(hi) and hi >= up - eps:
+                    st = "炸板"
+                if st != "—":
+                    out.at[i, "status"] = st
+                    n_stat += 1
+            log(f"limit_events[{iso}] 无记录 → 用 daily_bars 推导选股状态 {n_stat} 条（涨停/跌停/炸板）")
+        except Exception as exc:  # noqa: BLE001
+            log(f"daily_bars 推导选股状态失败（状态留空）：{exc!r}")
+    out["perf_updated_at"] = pd.Timestamp.now(tz="Asia/Shanghai")
+
+    path = save_table_snapshot(out, store_dir, "screener_results", iso)
+    log(f"screener_results 快照已更新（含当日涨幅）：{path}")
+    valid = out["chg_pct"].dropna()
+    if len(valid):
+        log(f"screener_results[{iso}] 选股涨幅回填 {len(out)} 只（有效 {len(valid)}）："
+            f"上涨 {int((valid > 0.005).sum())} / 下跌 {int((valid < -0.005).sum())} / "
+            f"平盘 {int((valid.abs() <= 0.005).sum())}，平均 {valid.mean():+.2f}%")
+    else:
+        log(f"screener_results[{iso}] 选股涨幅回填 {len(out)} 只：均无当日行情（停牌）")
+    return len(out)
+
+
 # ---------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(description="盘后拉取东财三池 + 候选股 1 分钟线写入数据湖")
@@ -600,6 +751,12 @@ def main() -> int:
         n_mb = write_minute_bars(con, mb, iso, args.store_dir)
         log(f"minute_bars 保存 {n_mb} 根 / {mb['symbol'].nunique() if len(mb) else 0} 只")
 
+    # 盘后统计当日选股结果个股涨幅，回填到数据湖 screener_results（不改动选股列）
+    try:
+        update_screener_performance(con, iso, args.store_dir)
+    except Exception as exc:  # noqa: BLE001
+        log(f"选股涨幅回填失败（忽略）：{exc!r}")
+
     # 把新写出的 parquet 注册为数据湖视图，并做一次回读校验
     ensure_lake_views(con, args.store_dir)
     try:
@@ -615,6 +772,20 @@ def main() -> int:
         log(f"回读校验 minute_bars[{iso}]：bars={r2[0]} symbols={r2[1]} 时间范围={r2[2]} ~ {r2[3]}")
     except Exception as exc:  # noqa: BLE001
         log(f"回读校验失败：{exc!r}")
+    try:
+        r3 = con.execute(
+            "select count(*) as n from screener_results where trade_date = CAST(? AS DATE)", [iso],
+        ).fetchone()
+        try:
+            r4 = con.execute(
+                "select count(chg_pct) from screener_results where trade_date = CAST(? AS DATE)", [iso],
+            ).fetchone()
+            perf_txt = r4[0]
+        except Exception:  # noqa: BLE001
+            perf_txt = "—（尚无表现列）"
+        log(f"回读校验 screener_results[{iso}]：rows={r3[0]} perf_filled={perf_txt}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"回读校验 screener_results[{iso}] 跳过：{exc!r}")
 
     con.close()
     log("完成")

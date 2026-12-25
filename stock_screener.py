@@ -26,6 +26,8 @@
   python stock_screener.py --email-preview    # 只生成 .eml 预览，不发信
 输出：
   选股结果_<asof>.csv / 选股结果_<asof>.md（默认写到当前目录）
+  CNE 数据湖 screener_results 表（intraday_lake/screener_results/trade_date=<下一交易日>.parquet
+    + duckdb 视图；盘后由 fetch_intraday 回填当日涨幅）
 邮件：
   通过 163 邮箱 SMTP 发送（默认 smtp.163.com:465 SSL），附件为 CSV + MD。
   凭据读取环境变量或 KEY=VALUE 配置文件（--mail-env，默认工作目录 .mail.env）：
@@ -51,12 +53,24 @@ import numpy as np
 import pandas as pd
 
 DB_DEFAULT = r"F:\work\ai-berkshire\data\cnequity\duckdb\cnequity.duckdb"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+STORE_DEFAULT = os.path.join(SCRIPT_DIR, "intraday_lake")
 
 RESULT_COLS = ["symbol", "name", "close", "total_mv", "ratio_250high", "close_vs_ma60",
                "ma10", "ma20", "ma30", "ma60", "ma_bull", "ma_score",
                "avg_turnover", "turn_trend_pct", "turn_score",
                "ma60_slope_20d", "slope_60d_pct", "r2_60d", "pivot_n",
                "max_pullback", "pivot_highs", "score", "last_date"]
+
+# 数据湖 screener_results 表列：选股信息（本脚本写入）；
+# 当日表现列（perf_*/open_pct/chg_pct/status/perf_updated_at）由 fetch_intraday.py 盘后回填，
+# 本脚本写快照时不带这些列（union_by_name 视图自动补 NULL / 取已回填文件的类型）
+SCREENER_RESULTS_COLS = [
+    "trade_date", "sel_date", "rank", "symbol", "name", "close", "total_mv",
+    "ratio_250high", "score", "energy_score", "energy_grade", "energy_env",
+    "energy_align", "energy_vp", "energy_kline", "energy_support", "energy_action",
+    "hist7_count", "hist14_count", "created_at",
+]
 
 
 def _mv_desc(args) -> str:
@@ -114,6 +128,60 @@ def recent_selection_counts(con, hist: pd.DataFrame, asof: str, window: int = 7)
     h = hist[hist["trade_date"].isin(dates)]
     cnt = h.groupby("symbol")["trade_date"].nunique()
     return {str(k): int(v) for k, v in cnt.items()}
+
+
+def _screener_results_src(con, store_dir: str) -> str | None:
+    """screener_results 的可查询数据源：优先数据湖视图（有数据），否则回退本地 parquet；都没有返回 None。"""
+    try:
+        n = con.execute("select count(*) from screener_results").fetchone()[0]
+        if n and n > 0:
+            return "screener_results"
+    except Exception:  # noqa: BLE001
+        pass
+    d = os.path.join(store_dir, "screener_results")
+    if os.path.isdir(d) and any(f.endswith(".parquet") for f in os.listdir(d)):
+        glob_p = os.path.join(d, "*.parquet").replace("\\", "/")
+        return f"read_parquet('{glob_p}', union_by_name = true)"
+    return None
+
+
+def recent_selection_counts_lake(con, asof: str, window: int, today_symbols,
+                                 store_dir: str) -> dict[str, int] | None:
+    """从数据湖 screener_results 表统计近 window 个交易日（含 asof）每只股票的入选次数。
+
+    窗口口径同 recent_selection_counts（daily_bars_adj 中 <= asof 的最近 window 个交易日）；
+    计数 = 窗口中 sel_date < asof 的历史行（按 sel_date 去重）+ 当日入选 today_symbols 各 +1。
+    数据源优先视图 screener_results，为空/异常回退本地 intraday_lake/screener_results parquet；
+    仍无数据返回 None（调用方回退 选中历史.csv）。
+    """
+    dates = [str(r[0])[:10] for r in con.execute(f"""
+        select distinct trade_date from daily_bars_adj
+        where trade_date <= CAST(? AS DATE) order by trade_date desc limit {int(window)}
+    """, [asof]).fetchall()]
+    if not dates:
+        return {}
+    asof_s = str(asof)[:10]
+    prior = {d for d in dates if d < asof_s}
+    src = _screener_results_src(con, store_dir)
+    if src is None:
+        return None
+    try:
+        rows = con.execute(
+            f"select symbol, CAST(sel_date AS DATE) from {src} "
+            "where sel_date >= CAST(? AS DATE) and sel_date < CAST(? AS DATE)",
+            [min(dates), asof_s],
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        return None
+    seen: dict[str, set] = {}
+    for sym, sd in rows:
+        s = str(sd)[:10]
+        if s in prior:
+            seen.setdefault(str(sym), set()).add(s)
+    out = {sym: len(ds) for sym, ds in seen.items()}
+    for sym in today_symbols:
+        out[str(sym)] = out.get(str(sym), 0) + 1
+    return out
 
 
 def analyze_symbol(closes: np.ndarray, highs: np.ndarray, lows: np.ndarray,
@@ -249,12 +317,15 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
                        mv_desc: str = "", min_turnover: float = 0.0,
                        turnover_window: int = 20, max_turnover: float = 0.0,
                        attachments: list[tuple[str, str]] | None = None,
-                       energy_support_window: int = 30, hist_window: int = 7) -> EmailMessage:
+                       energy_support_window: int = 30, hist_window: int = 7,
+                       hist_window2: int = 14) -> EmailMessage:
     """把选股结果组装成 HTML + 纯文本邮件，附带 CSV/MD。"""
     n = len(res)
     has_energy = "energy_grade" in res.columns
     has_hist = "hist7_count" in res.columns
+    has_hist14 = "hist14_count" in res.columns
     hist_label = f"近{hist_window}日入选"
+    hist_label14 = f"近{hist_window2}日入选"
     subject = f"{subject_prefix}爬坡选股结果 {asof}：{n} 只"
     if has_energy:
         subject += "（能量排序）"
@@ -302,7 +373,8 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
             tr_txt = (f"换手 {r['avg_turnover']:.1f}%(趋势 {r['turn_trend_pct']:+.1f}%/日, 分 {r['turn_score']:.0f})  "
                       if pd.notna(r.get("avg_turnover")) else "")
             en_txt = (f"能量 {r['energy_score']:.0f}分·{r['energy_grade']}  " if has_energy and pd.notna(r.get("energy_score")) else "")
-            hist_txt = (f"{hist_label} {int(r['hist7_count'])}次  " if has_hist else "")
+            hist_txt = ((f"{hist_label} {int(r['hist7_count'])}次  " if has_hist else "")
+                        + (f"{hist_label14} {int(r['hist14_count'])}次  " if has_hist14 else ""))
             text.append(
                 f"{i:>2}. {r['symbol']} {r['name']}  收盘 {r['close']:.2f}  "
                 f"{mv_txt}{hist_txt}距{high_window}日高点 {r['ratio_250high']:.1f}%  高于MA60 {r['close_vs_ma60']:+.1f}%  "
@@ -323,6 +395,7 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
         f"{h}</th>"
         for h in (["#", "代码", "名称", "收盘", "总市值(亿)"]
                   + ([hist_label] if has_hist else [])
+                  + ([hist_label14] if has_hist14 else [])
                   + [f"距{high_window}日高点", "高于MA60",
                      "MA10/20/30/60", "多头排列", "均线分", "换手(20日/趋势/分)",
                      "R²(60日)", "反弹高点数", "最大回调"]
@@ -339,6 +412,8 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
                  f"{r['close']:.2f}", mv_txt]
         if has_hist:
             cells.append(str(int(r["hist7_count"])))
+        if has_hist14:
+            cells.append(str(int(r["hist14_count"])))
         cells += [f"{r['ratio_250high']:.1f}%",
                   f"{r['close_vs_ma60']:+.1f}%",
                   f"{r['ma10']:.2f}/{r['ma20']:.2f}/{r['ma30']:.2f}/{r['ma60']:.2f}",
@@ -353,7 +428,7 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
             f'white-space:nowrap">{c}</td>'
             for c in cells) + "</tr>")
     if not body_html:
-        colsp = 14 + (2 if has_energy else 0) + (1 if has_hist else 0)
+        colsp = 14 + (2 if has_energy else 0) + (1 if has_hist else 0) + (1 if has_hist14 else 0)
         body_html.append(f'<tr><td colspan="{colsp}" style="padding:10px;color:#6b7280">'
                          "本期没有股票同时满足四个条件。</td></tr>")
     rules_html = ""
@@ -385,6 +460,7 @@ def build_result_email(asof: str, res: pd.DataFrame, stats: dict, sample: int,
         "完整多头 +4，相邻均线关系各 +2，满分 10）与换手趋势分（近 20 日换手率回归相对斜率×2.5，0–10）之和。"
         + ("能量分/评级来自 stock_energy 趋势能量判断（均线环境×量价×K线×回踩承接）。" if has_energy else "")
         + (f"{hist_label}=最近 {hist_window} 个交易日（含当日）被选股脚本选中的次数。" if has_hist else "")
+        + (f"{hist_label14}=最近 {hist_window2} 个交易日（含当日）被选股脚本选中的次数。" if has_hist14 else "")
         + "价格为前复权收盘价，仅供研究参考，不构成投资建议。</p>"
         "</body></html>"
     )
@@ -434,7 +510,8 @@ def handle_email(args, asof: str, res: pd.DataFrame, stats: dict, sample: int,
                                  sender, recipients or ["me@example.com"], subject_prefix,
                                  args.high_window, args.min_score, _mv_desc(args),
                                  args.min_turnover, args.turnover_window, args.max_turnover,
-                                 attachments, getattr(args, "energy_support_window", 30), getattr(args, "hist_window", 7))
+                                 attachments, getattr(args, "energy_support_window", 30), getattr(args, "hist_window", 7),
+                                 getattr(args, "hist_window2", 14))
         eml_path = os.path.join(args.outdir, f"邮件预览_{asof}.eml")
         with open(eml_path, "wb") as f:
             f.write(msg.as_bytes())
@@ -453,7 +530,8 @@ def handle_email(args, asof: str, res: pd.DataFrame, stats: dict, sample: int,
                              formataddr(("爬坡选股助手", smtp_user)),
                              recipients, subject_prefix, args.high_window, args.min_score,
                              _mv_desc(args), args.min_turnover, args.turnover_window, args.max_turnover,
-                             attachments, getattr(args, "energy_support_window", 30), getattr(args, "hist_window", 7))
+                             attachments, getattr(args, "energy_support_window", 30), getattr(args, "hist_window", 7),
+                             getattr(args, "hist_window2", 14))
     try:
         send_email(msg, smtp_host, smtp_port, smtp_user, smtp_pass)
     except Exception as exc:  # noqa: BLE001 - 网络/认证错误都需提示给用户
@@ -577,6 +655,68 @@ def build_energy_ranking(con, res: pd.DataFrame, asof: str, outdir: str,
     return csv, md, merged, bcsv
 
 
+def write_screener_results(con, args, email_res: pd.DataFrame, asof: str) -> str | None:
+    """把当日选股结果写入 CNE 数据湖 screener_results（parquet 快照 + 视图）。
+
+    - trade_date = 选股适用的交易日（asof 的下一个交易日，来自 trading_calendar）；sel_date = asof；
+    - 列 = 最终邮件结果（--with-energy 时为能量排序含 energy_* 与 hist7_count）+ rank +
+      created_at（不含当日表现列；perf_*/open_pct/chg_pct/status/perf_updated_at 由
+      fetch_intraday.py 盘后回填）；
+    - 快照写到 <store_dir>/screener_results/trade_date=<trade_date>.parquet（同日重跑幂等覆盖），
+      再注册数据湖视图。注册读写连接前会关闭只读 con。
+    返回快照路径（无结果/失败返回 None）。
+    """
+    if email_res is None or len(email_res) == 0:
+        print("当日无选股结果，未写入 screener_results")
+        return None
+    try:
+        nxt = con.execute(
+            "select min(trade_date) from trading_calendar "
+            "where trade_date > CAST(? AS DATE) and is_trading", [asof]
+        ).fetchone()[0]
+    except Exception as exc:  # noqa: BLE001
+        print(f"查询下一交易日失败（trade_date 退回 {asof}）：{exc!r}")
+        nxt = None
+    if nxt is None:
+        print(f"警告：trading_calendar 未找到 {asof} 之后的交易日，trade_date 退回 {asof}")
+    trade_date = str(nxt)[:10] if nxt is not None else asof
+
+    out = email_res.reset_index(drop=True).copy()
+    out.insert(0, "rank", range(1, len(out) + 1))
+    out.insert(0, "sel_date", asof)
+    out.insert(0, "trade_date", trade_date)
+    out["trade_date"] = pd.to_datetime(out["trade_date"]).dt.date
+    out["sel_date"] = pd.to_datetime(out["sel_date"]).dt.date
+    out["created_at"] = pd.Timestamp.now(tz="Asia/Shanghai")
+    for c in SCREENER_RESULTS_COLS:
+        if c not in out.columns:
+            out[c] = None
+    out = out[SCREENER_RESULTS_COLS]
+
+    import fetch_intraday as fi
+    try:
+        path = fi.save_table_snapshot(out, args.store_dir, "screener_results", trade_date)
+        print(f"当日选股结果已写入数据湖 screener_results（trade_date={trade_date}，{len(out)} 只）：{path}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"写入 screener_results 快照失败（忽略）：{exc!r}")
+        return None
+
+    # 注册数据湖视图（需读写连接 → 先关闭只读连接；失败时 parquet 已落盘，下次 fetch_intraday 会重试）
+    try:
+        con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        con_rw = duckdb.connect(args.db)
+        try:
+            fi.ensure_lake_views(con_rw, args.store_dir, tables=("screener_results",))
+        finally:
+            con_rw.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"screener_results 视图注册失败（parquet 已保存，下次 fetch_intraday 会重试注册）：{exc!r}")
+    return path
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CNE 数据湖：爬坡选股")
     ap.add_argument("--db", default=DB_DEFAULT, help="CNEquity duckdb 路径")
@@ -619,9 +759,13 @@ def main() -> int:
                         os.path.dirname(os.path.abspath(__file__)), "选中历史.csv"),
                     help="入选历史文件（默认脚本目录 选中历史.csv）；用于统计近 N 日入选次数")
     ap.add_argument("--hist-window", type=int, default=7, help="近 N 个交易日入选次数（默认 7，邮件列）")
+    ap.add_argument("--hist-window2", type=int, default=14,
+                    help="近 N 个交易日入选次数（第二个窗口，默认 14，邮件列「近14日入选」）")
     ap.add_argument("--exclude-st", action="store_true", help="排除 ST/*ST")
     ap.add_argument("--top", type=int, default=50, help="报告展示前 N 只")
     ap.add_argument("--outdir", default=".", help="输出目录")
+    ap.add_argument("--store-dir", default=STORE_DEFAULT,
+                    help="数据湖 parquet 存储目录（默认脚本目录 intraday_lake；screener_results 快照写入其中）")
     ap.add_argument("--email", action="store_true",
                     help="强制发送邮件；未配置凭据时报错（默认：已配置凭据时自动发送）")
     ap.add_argument("--no-email", action="store_true", help="不发送邮件")
@@ -634,6 +778,12 @@ def main() -> int:
     ap.add_argument("--mail-env", default=None,
                     help="KEY=VALUE 配置文件；默认查找脚本目录下 .mail.env。"
                          "密码只从文件/环境变量 SCREENER_SMTP_PASS 读取，避免出现在命令历史")
+    ap.add_argument("--no-em-sync", action="store_true",
+                    help="不把选股结果同步到东方财富自选股（默认在正式每日运行且配置了 .em.env 时自动同步）")
+    ap.add_argument("--em-env", default=None,
+                    help="东方财富自选配置（EM_MX_APIKEY=...）；默认查找脚本目录下 .em.env")
+    ap.add_argument("--em-grade", default="强",
+                    help="同步到东方财富自选的能量评级（默认 强；需 --with-energy）")
     args = ap.parse_args()
 
     con = duckdb.connect(args.db, read_only=True)
@@ -887,22 +1037,59 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"能量评级计算失败（忽略）：{exc!r}")
 
-    # 近 N 日入选次数（含当日）：更新选中历史 → 统计 → 写入邮件结果 / 能量排序 CSV 附件
+    # 近 N 日入选次数（含当日）：更新选中历史 → 统计（优先 CNE screener_results，回退 选中历史.csv）
+    # → 写入邮件结果 / 能量排序 CSV 附件
     try:
         hist = update_selection_history(args.history_file, asof, res)
-        cnt_map = recent_selection_counts(con, hist, asof, args.hist_window)
+        today_syms = set(res["symbol"].astype(str))
+        cnt7 = recent_selection_counts_lake(con, asof, args.hist_window, today_syms, args.store_dir)
+        src7 = "数据湖 screener_results"
+        if cnt7 is None:
+            cnt7 = recent_selection_counts(con, hist, asof, args.hist_window)
+            src7 = "选中历史.csv 回退"
+        cnt14 = recent_selection_counts_lake(con, asof, args.hist_window2, today_syms, args.store_dir)
+        src14 = "数据湖 screener_results"
+        if cnt14 is None:
+            cnt14 = recent_selection_counts(con, hist, asof, args.hist_window2)
+            src14 = "选中历史.csv 回退"
         email_res = email_res.copy()
-        email_res["hist7_count"] = email_res["symbol"].map(cnt_map).fillna(0).astype(int)
-        print(f"近 {args.hist_window} 日入选次数已计算（历史文件 {args.history_file}，累计 {len(hist)} 条记录）")
+        email_res["hist7_count"] = email_res["symbol"].map(cnt7).fillna(0).astype(int)
+        email_res["hist14_count"] = email_res["symbol"].map(cnt14).fillna(0).astype(int)
+        print(f"近 {args.hist_window}/{args.hist_window2} 日入选次数已计算（近{args.hist_window}日来源：{src7}；"
+              f"近{args.hist_window2}日来源：{src14}；历史文件 {args.history_file} 累计 {len(hist)} 条记录）")
         if args.with_energy and email_csv and os.path.exists(email_csv):
             try:
                 edf = pd.read_csv(email_csv, dtype={"symbol": str})
-                edf["hist7_count"] = edf["symbol"].map(cnt_map).fillna(0).astype(int)
+                edf["hist7_count"] = edf["symbol"].map(cnt7).fillna(0).astype(int)
+                edf["hist14_count"] = edf["symbol"].map(cnt14).fillna(0).astype(int)
                 edf.to_csv(email_csv, index=False, encoding="utf-8-sig")
             except Exception as exc:  # noqa: BLE001
-                print(f"向能量排序 CSV 附加近{args.hist_window}日入选列失败（忽略）：{exc!r}")
+                print(f"向能量排序 CSV 附加入选次数列失败（忽略）：{exc!r}")
     except Exception as exc:  # noqa: BLE001
-        print(f"近 {args.hist_window} 日入选次数计算失败（忽略）：{exc!r}")
+        print(f"近 {args.hist_window}/{args.hist_window2} 日入选次数计算失败（忽略）：{exc!r}")
+
+    # 当日选股结果写入 CNE 数据湖 screener_results（供 fetch_intraday 回填涨幅、market_sentiment 读取）
+    try:
+        write_screener_results(con, args, email_res, asof)
+    except Exception as exc:  # noqa: BLE001
+        print(f"写入 screener_results 失败（忽略）：{exc!r}")
+
+    # 同步能量评级「强」的选股到东方财富自选（默认仅正式每日运行：未指定 --asof、非 --no-email/--email-preview）
+    if args.no_em_sync:
+        print("东方财富自选同步：已关闭（--no-em-sync）")
+    elif args.asof is not None:
+        print("东方财富自选同步：跳过（显式 --asof 回溯运行不改动自选）")
+    elif args.no_email or args.email_preview:
+        print("东方财富自选同步：跳过（--no-email / --email-preview 运行不改动自选）")
+    elif not args.with_energy:
+        print("东方财富自选同步：跳过（未启用 --with-energy，无能量评级）")
+    else:
+        try:
+            import em_watchlist as ew
+            ew.sync_from_frame(email_res, asof, grade=args.em_grade,
+                               store_dir=args.store_dir, env_path=args.em_env)
+        except Exception as exc:  # noqa: BLE001
+            print(f"东方财富自选同步失败（忽略）：{exc!r}")
 
     if args.no_email:
         return 0

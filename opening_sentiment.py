@@ -19,6 +19,10 @@
     em_pools_YYYYMMDD_HHMM.json    东财三池
   同一分钟内重复调用直接读缓存、不再发网络请求；--no-cache 强制重新抓取。
 
+写入数据湖：
+  每次速报写 CNE 数据湖 market_sentiment_daily 一行（kind='open'，snapshot_time='HH:MM'，open_* 列），
+  与收盘情绪（kind='close'）同表按 (kind, snapshot_time) 合并；当日 09:32/09:45/10:00/10:30/14:30 各行都保留。
+
 用法：
   python opening_sentiment.py            # 现在时点
   python opening_sentiment.py --no-cache # 忽略本分钟缓存强制刷新
@@ -44,6 +48,7 @@ import requests
 DB_DEFAULT = r"F:\work\ai-berkshire\data\cnequity\duckdb\cnequity.duckdb"
 CACHE_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_cache_opening")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+STORE_DEFAULT = os.path.join(SCRIPT_DIR, "intraday_lake")
 TX_URL = "https://qt.gtimg.cn/q="
 EM_UT = "7eea3edcaed734bea9cbfc24409ed989"
 EM_POOLS = {
@@ -221,7 +226,7 @@ def handle_email(args, target: str, report_md: str, tone_label: str) -> int:
     recipients = [a.strip() for a in to_raw.replace(";", ",").split(",") if a.strip()]
     configured = bool(smtp_user and smtp_pass)
     hm = dt.datetime.now().strftime("%H:%M")
-    subject = f"{args.subject or ''}开盘情绪速报 {target} {hm}：{tone_label}"
+    subject = f"{args.subject or ''}盘中情绪速报 {target} {hm}：{tone_label}"
 
     def _build(sender: str):
         msg = EmailMessage()
@@ -233,7 +238,7 @@ def handle_email(args, target: str, report_md: str, tone_label: str) -> int:
         return msg
 
     if args.email_preview:
-        sender = formataddr(("开盘情绪助手", smtp_user or "screener@163.com"))
+        sender = formataddr(("盘中情绪助手", smtp_user or "screener@163.com"))
         msg = _build(sender)
         eml = os.path.join(args.outdir, f"开盘情绪预览_{target}_{dt.datetime.now():%H%M}.eml")
         with open(eml, "wb") as f:
@@ -246,7 +251,7 @@ def handle_email(args, target: str, report_md: str, tone_label: str) -> int:
             return 2
         print("提示：未配置邮箱凭据，本次不发送邮件。")
         return 0
-    msg = _build(formataddr(("开盘情绪助手", smtp_user)))
+    msg = _build(formataddr(("盘中情绪助手", smtp_user)))
     try:
         ms.send_email_smtp(msg, smtp_host, smtp_port, smtp_user, smtp_pass)
     except Exception as exc:  # noqa: BLE001
@@ -257,15 +262,52 @@ def handle_email(args, target: str, report_md: str, tone_label: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 写入数据湖 market_sentiment_daily（kind='open' 行，每次速报一行，保留当日各时点快照）
+# ---------------------------------------------------------------------------
+def write_opening_sentiment(args, target: str, now: dt.datetime, values: dict) -> str | None:
+    """把本次开盘情绪速报写成数据湖 market_sentiment_daily 的一行（kind='open'，snapshot_time=HH:MM）。
+
+    与收盘情绪（kind='close'）同表，按 (kind, snapshot_time) 合并、互不覆盖：
+    同分钟重跑覆盖同键行，09:32 / 09:45 / 10:00 / 10:30 / 14:30 等不同时点各自保留。失败只告警，不影响报告/邮件。
+    """
+    import market_sentiment as ms
+    import fetch_intraday as fi
+    row = {"kind": "open", "snapshot_time": now.strftime("%H:%M"),
+           "created_at": pd.Timestamp.now(tz="Asia/Shanghai")}
+    row.update(values)
+    try:
+        path = ms.upsert_sentiment_rows([row], args.store_dir, target)
+        print(f"开盘情绪已写入数据湖 market_sentiment_daily（trade_date={target}，kind=open，"
+              f"snapshot_time={row['snapshot_time']}，定调={values.get('open_tone')}）：{path}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"写入 market_sentiment_daily 失败（忽略）：{exc!r}")
+        return None
+    try:
+        con_rw = duckdb.connect(args.db)
+        try:
+            fi.ensure_lake_views(con_rw, args.store_dir, tables=("market_sentiment_daily",))
+        finally:
+            con_rw.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"market_sentiment_daily 视图注册失败（parquet 已保存，下次 fetch_intraday 会重试注册）：{exc!r}")
+    return path
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(description="开盘情绪速报（9:25–10:30）：定基调、看承接")
     ap.add_argument("--db", default=DB_DEFAULT, help="CNEquity duckdb 路径")
     ap.add_argument("--date", default=None, help="目标交易日 YYYY-MM-DD（默认今天）")
+    ap.add_argument("--snapshot-time", default=None,
+                    help="HH:MM；按该时点缓存回放重算（补历史开盘情绪；需配合 --date，"
+                         "缓存 tx_quotes/em_pools 缺失直接退出、不联网）")
     ap.add_argument("--cache-dir", default=CACHE_DEFAULT, help="分钟级缓存目录（默认 _cache_opening）")
     ap.add_argument("--no-cache", action="store_true", help="忽略本分钟缓存，强制重新抓取（仍会写入缓存）")
     ap.add_argument("--delay", type=float, default=0.35, help="东财三池请求间隔秒")
     ap.add_argument("--retries", type=int, default=3, help="请求重试次数")
     ap.add_argument("--outdir", default=".", help="报告输出目录")
+    ap.add_argument("--store-dir", default=STORE_DEFAULT,
+                    help="数据湖 parquet 存储目录（默认脚本目录 intraday_lake；market_sentiment_daily 写入其中）")
     ap.add_argument("--no-file", action="store_true", help="只打印不写文件")
     ap.add_argument("--email", action="store_true",
                     help="强制发送邮件（默认：.mail.env 已配置凭据时自动发送）")
@@ -283,7 +325,29 @@ def main() -> int:
     now = dt.datetime.now()
     target = args.date or now.strftime("%Y-%m-%d")
     ymd = target.replace("-", "")
-    mkey = minute_key()
+    replay = bool(args.snapshot_time)
+    if replay:
+        if not args.date:
+            print("--snapshot-time 需要同时指定 --date YYYY-MM-DD")
+            return 1
+        if not re.fullmatch(r"\d{2}:\d{2}", args.snapshot_time):
+            print(f"--snapshot-time 格式应为 HH:MM：{args.snapshot_time}")
+            return 1
+        try:
+            snap_dt = dt.datetime.strptime(f"{target} {args.snapshot_time}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            print(f"--snapshot-time / --date 解析失败：{args.date} {args.snapshot_time}")
+            return 1
+        mkey = f"{ymd}_{snap_dt.strftime('%H%M')}"
+        miss = [f for f in (f"tx_quotes_{mkey}.json", f"em_pools_{mkey}.json")
+                if not os.path.exists(os.path.join(args.cache_dir, f))]
+        if miss:
+            print(f"回放缓存缺失（{args.cache_dir}）：{', '.join(miss)}；不发起网络请求，退出")
+            return 1
+    else:
+        snap_dt = now
+        mkey = minute_key()
+    force = False if replay else args.no_cache
 
     os.makedirs(args.cache_dir, exist_ok=True)
     _cleanup_cache(args.cache_dir)
@@ -309,7 +373,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         _n = 0
     if not _n:
-        _pq_dir = os.path.join(SCRIPT_DIR, "intraday_lake", "limit_events")
+        _pq_dir = os.path.join(args.store_dir, "limit_events")
         if os.path.isdir(_pq_dir) and any(f.endswith(".parquet") for f in os.listdir(_pq_dir)):
             _glob = os.path.join(_pq_dir, "*.parquet").replace("\\", "/")
             le_src = f"read_parquet('{_glob}', union_by_name = true)"
@@ -343,13 +407,13 @@ def main() -> int:
     tx_codes = [to_tx(s) for s in prev_df["symbol"].tolist()] + [c for c, _ in INDEXES]
     try:
         snap, tx_hit, tx_file = fetch_tx_snapshot(sess, tx_codes, args.cache_dir, mkey,
-                                                  args.no_cache, args.retries)
+                                                  force, args.retries)
     except Exception as exc:  # noqa: BLE001
         print(f"腾讯快照获取失败：{exc!r}")
         return 2
     log(f"腾讯快照 {'缓存命中' if tx_hit else '实时抓取'}：{tx_file}（{len(snap)} 条）")
 
-    pools, em_hit, em_file = fetch_em_pools(sess, ymd, args.cache_dir, mkey, args.no_cache,
+    pools, em_hit, em_file = fetch_em_pools(sess, ymd, args.cache_dir, mkey, force,
                                             args.delay, args.retries)
     log(f"东财三池 {'缓存命中' if em_hit else '实时抓取'}：{em_file}")
 
@@ -465,7 +529,7 @@ def main() -> int:
     qt = ""
     if len(quote_time) >= 14:
         qt = f"{quote_time[0:4]}-{quote_time[4:6]}-{quote_time[6:8]} {quote_time[8:10]}:{quote_time[10:12]}:{quote_time[12:14]}"
-    L = [f"# 开盘情绪速报 · {target} {now.strftime('%H:%M')}", ""]
+    L = [f"# 盘中情绪速报 · {target} {snap_dt.strftime('%H:%M')}", ""]
     L.append("## 一、开盘定调")
     L.append("")
     L.append(f"- **定调：{tone}**")
@@ -548,9 +612,59 @@ def main() -> int:
     report = "\n".join(L)
     print("\n" + report)
 
+    # 写入 CNE 数据湖 market_sentiment_daily（kind='open' 行；每次速报一行，保留当日各时点快照）
+    try:
+        idx_chg = {}
+        for code, _nm in INDEXES:
+            p = snap.get(code)
+            try:
+                idx_chg[code] = float(p[32]) if (p and len(p) > 32) else float("nan")
+            except Exception:  # noqa: BLE001
+                idx_chg[code] = float("nan")
+        live_zb_rate = (live_zb / (live_zt + live_zb) * 100.0
+                        if (live_zt is not None and live_zb is not None and (live_zt + live_zb) > 0)
+                        else float("nan"))
+        open_vals = {
+            "open_tone": {"warm": "偏暖", "cold": "偏冷", "neutral": "中性"}[tone_key],
+            "open_tone_desc": tone,
+            "open_prev_trade_date": prev_day,
+            "open_prev_zt_n": prev_zt_n,
+            "open_prev_dt_n": int(prev_dt_n) if prev_dt_n is not None else None,
+            "open_prev_max_lb": max_lb,
+            "open_prev_zt_open_mean": s_all["open_mean"],
+            "open_prev_zt_high": s_all["high"],
+            "open_prev_zt_low": s_all["low"],
+            "open_prev_zt_flat": s_all["flat"],
+            "open_prev_zt_high_ratio": s_all["high_ratio"],
+            "open_prev_zt_low_ratio": s_all["low_ratio"],
+            "open_prev_zt_yizi": s_all["yizi"],
+            "open_prev_zt_he": s_all["he"],
+            "open_prev_zt_now_mean": s_all["now_mean"],
+            "open_prev_zt_red_ratio": s_all["red_ratio"],
+            "open_lb_n": s_lb["n"],
+            "open_lb_open_mean": s_lb["open_mean"],
+            "open_mb_n": s_mb["n"],
+            "open_mb_open_mean": s_mb["open_mean"],
+            "open_live_zt": live_zt,
+            "open_live_zb": live_zb,
+            "open_live_dt": live_dt,
+            "open_live_zhaban_rate": live_zb_rate,
+            "open_live_max_board": live_max_board,
+            "open_pool_ok": bool(pool_ok),
+            "open_plan_stage": plan["stage"] if plan else None,
+            "open_plan_outlook": plan["outlook"] if plan else None,
+            "open_verdict": verdict or None,
+            "open_sh_chg": idx_chg.get("sh000001", float("nan")),
+            "open_sz_chg": idx_chg.get("sz399001", float("nan")),
+            "open_cyb_chg": idx_chg.get("sz399006", float("nan")),
+        }
+        write_opening_sentiment(args, target, snap_dt, open_vals)
+    except Exception as exc:  # noqa: BLE001
+        print(f"写入 market_sentiment_daily 失败（忽略）：{exc!r}")
+
     if not args.no_file:
         os.makedirs(args.outdir, exist_ok=True)
-        path = os.path.join(args.outdir, f"开盘情绪_{target}_{now.strftime('%H%M')}.md")
+        path = os.path.join(args.outdir, f"开盘情绪_{target}_{snap_dt.strftime('%H%M')}.md")
         with open(path, "w", encoding="utf-8") as f:
             f.write(report)
         print(f"\n已写：{path}")

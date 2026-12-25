@@ -68,20 +68,45 @@ score = 15% × 成交额分        # np.interp(0.7,1.0,1.2,1.5,1.8 → 0,30,70,9
 - 解读：尾盘炸板率 ≥20% 或未回封 ≥1 → 提示次日防分歧；回封率 ≥50%（且炸板 ≥2）→ 尾盘承接较强偏修复。
 - 无分钟数据时自动退回日线代理（炸板率、大面股、昨日最高板去向）。日线不完整时用 `limit_events` 的涨停/炸板状态 + 分钟线最高价近似涨停价兜底。
 
-## 七、次日预案
+## 七、当日选股表现
+
+读取 CNE 数据湖 `screener_results` 表中 `trade_date = asof` 的当日选股结果（由 07:00 `stock_screener.py` 写入、21:00 `fetch_intraday.py` 回填当日涨幅），统计**全部入选个股当日（asof）的涨跌情况**：
+
+- **读取**：先查数据湖视图 `screener_results`；为空或视图不存在（数据湖重建重置）时回退直读 `intraday_lake/screener_results/*.parquet`；无当日记录时该节显示「CNE 数据湖 screener_results 无 <asof> 选股结果（或未入库），本项跳过」。
+- **表现字段**：优先用表中已回填的 `open_pct / chg_pct / perf_close / status`；未回填（为空）的行用当日 `daily_bars` 兜底计算（开/收/昨收、涨停/跌停/炸板状态）。
+- **逐股**：代码、名称、近7日入选 / 近14日入选（直接取 `screener_results` 行的 `hist7_count` / `hist14_count`，由 `stock_screener.py` 写入；旧行缺列显示「—」）、能量评级/能量分（无能量评级时显示综合评分）、今开涨幅 `(今开 ÷ 昨收 − 1)×100%`、今日涨跌幅 `(收盘 ÷ 昨收 − 1)×100%`、收盘价、状态（涨停 / 跌停 / 炸板 / —）；当日停牌或无行情的个股标记「停牌/无数据」，不计入统计。
+- **汇总**：上涨 / 下跌 / 平盘家数与上涨占比、平均与中位涨跌幅、涨停/跌停家数、最强/最弱个股、高开/低开家数；并与全市场中位涨跌幅对比给出超额（pct）。
+
+## 八、次日预案
 
 按阶段输出：预判（修复/延续/分歧加剧/退潮延续）、观察重点（具体阈值）、操作策略（仓位建议 0–5 成与做法）。例：
 - 分歧：降仓防守（≤2–3 成），看最高标回封/跳水、涨停能否回 60+、溢价能否转正、跌停 ≤10；
 - 退潮：防守为主（0–1 成或空仓），等冰点后涨停回升+高度重建+溢价转正；
 - 发酵：可正常参与（3–5 成），聚焦主线核心与强势连板。
 
-## 八、输出与邮件
+## 九、输出与邮件
 
-- `情绪日报_<asof>.md`：核心结论 + 六维仪表盘（今日/昨日/阈值/判定）+ 全日数据汇总 + 晋级率梯队 + 周期阶段判断 + 尾盘信号 + 次日预案 + 近 10 日情绪面板 + 口径说明。
+- `情绪日报_<asof>.md`：核心结论 + 六维仪表盘（今日/昨日/阈值/判定）+ 全日数据汇总 + 晋级率梯队 + 周期阶段判断 + 尾盘信号 + 当日选股表现 + 次日预案 + 近 10 日情绪面板 + 口径说明。
 - `情绪面板_<asof>.csv`：近 15 日面板（date、amount_trillion、zt_count、dt_count、zhaban_count、zhaban_rate、big_mian、max_board、lianban_count、premium_pct、premium_win_pct、promotion_pct、up_count、down_count、median_chg_pct、score、stage、tail_available、tail_zhaban_rate、tail_reseal_rate）。
 - 邮件：主题 `大盘情绪日报 <asof>：<阶段>（温度 N）`；HTML（Markdown 自动转表格）+ 纯文本；附件 `情绪日报_<asof>.md` + `情绪面板_<asof>.csv`；复用 `.mail.env`。
+- 数据湖：`market_sentiment_daily` 表写入当日收盘情绪行（见第十节）。
 
-## 九、命令行与定时任务
+## 十、写入数据湖 `market_sentiment_daily`（每日市场情绪入库，多行/日）
 
-- 参数：`--db`、`--asof`、`--days 45`、`--outdir`、`--intraday auto|on|off`、`--tail-start 14:30`，及邮件参数（`--email/--no-email/--email-preview/--to/--subject/--smtp-*/--mail-env`）。
+市场情绪统一存放在 `market_sentiment_daily`（沿用 `limit_events` 的 parquet 快照 + 视图方案），**每日多行**，与开盘情绪（`opening_sentiment.py`）同表：
+
+- 行键 `(trade_date, kind, snapshot_time)`：
+  - `kind='open'`：每次盘中速报一行，`snapshot_time='HH:MM'`（运行时间），当日 09:32 / 09:45 / 10:00 / 10:30 / 14:30 各行**全部保留**（同一分钟重跑覆盖同键行），带 `open_*` 列（见 [opening_sentiment.md](opening_sentiment.md)）；由 `opening_sentiment.py` 写入；
+  - `kind='close'`：本脚本每日一行，`snapshot_time='close'`，带下列收盘列。
+- 快照：`intraday_lake/market_sentiment_daily/trade_date=YYYY-MM-DD.parquet`（`--store-dir` 可改）；
+- 视图：`CREATE OR REPLACE VIEW market_sentiment_daily AS SELECT * FROM read_parquet('<store>/market_sentiment_daily/*.parquet', union_by_name = true)`（由 `fetch_intraday.ensure_lake_views` 注册；两个写入脚本写完快照后各开短暂读写连接注册，失败只告警，下次 `fetch_intraday` 会重试注册）；
+- 合并写入：`upsert_sentiment_rows(rows, store_dir, iso)`（本文件）读已有当日快照 → 按 `(kind, snapshot_time)` 去重（新行覆盖旧行、其它行保留）→ 补齐全列并按 `SENTIMENT_TABLE_DTYPES` 统一类型写回；写入顺序无关（先开后收 / 先收后开均可）。旧格式单行快照（无 `kind/snapshot_time` 列）读取时视作收盘行（`kind='close'`, `snapshot_time='close'`）；
+- 公共列：`trade_date, kind, snapshot_time, created_at`；
+- 收盘列（同 `情绪面板_<asof>.csv`，`date` → `trade_date`）：`amount_trillion, zt_count, dt_count, zhaban_count, zhaban_rate, big_mian, max_board, lianban_count, premium_pct, premium_win_pct, promotion_pct, up_count, down_count, median_chg_pct, score, stage, tail_available, tail_zhaban_rate, tail_reseal_rate`；
+- 开盘列 `open_*` 共 32 个（列表见 opening_sentiment.md）；开盘行收盘列为 NULL，收盘行 `open_*` 列为 NULL；
+- `--asof` 回溯历史时写出该历史日的 close 行（可补历史），近 15 日面板仍以 `情绪面板_<asof>.csv` 输出。
+
+## 十一、命令行与定时任务
+
+- 参数：`--db`、`--asof`、`--days 45`、`--outdir`、`--store-dir`、`--intraday auto|on|off`、`--tail-start 14:30`，及邮件参数（`--email/--no-email/--email-preview/--to/--subject/--smtp-*/--mail-env`）。
 - 定时任务 `MarketSentimentDaily1930`：`run_sentiment_daily.ps1` → `py market_sentiment.py`；**每周一~周五 21:30**；法定节假日 `trading_calendar.is_trading=False` 自动跳过；手册 `--asof` 不拦截。

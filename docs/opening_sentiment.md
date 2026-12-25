@@ -79,7 +79,16 @@
 - 东财三池任一请求失败：重试 3 次（指数退避）后该池标记 `ok=False`，报告显示"—/部分不可用"，不阻塞其余部分；腾讯快照失败则退出码 2。
 - 请求限速：东财三池之间 `--delay 0.35` 秒，腾讯批量一次 60 只。
 
-## 八、用法与定时任务
+## 八、写入数据湖 `market_sentiment_daily`（`open_*` 行）
+
+每次运行把本次开盘情绪速报写入数据湖 `market_sentiment_daily` 一行（`kind='open'`，`snapshot_time` = 本次运行时间 `HH:MM`），与收盘情绪（`kind='close'`，`market_sentiment.py` 写入）同表：
+
+- 行键 `(trade_date, kind, snapshot_time)`：当日 09:32 / 09:45 / 10:00 / 10:30 / 14:30 每次速报各占一行、**全部保留**；同一分钟重跑覆盖同键行；收盘行不受影响。合并由 `market_sentiment.upsert_sentiment_rows` 完成（读当日 parquet → 按行键去重 → 写回 `intraday_lake/market_sentiment_daily/trade_date=<date>.parquet`，`--store-dir` 可改）；
+- 视图注册：写完快照后开短暂读写连接 `fetch_intraday.ensure_lake_views(..., tables=("market_sentiment_daily",))`（失败只告警，parquet 已落盘）；
+- `open_*` 列：`open_tone`（偏暖/偏冷/中性）、`open_tone_desc`（完整定调）、`open_prev_trade_date`、`open_prev_zt_n`、`open_prev_dt_n`、`open_prev_max_lb`、`open_prev_zt_open_mean`、`open_prev_zt_high`、`open_prev_zt_low`、`open_prev_zt_flat`、`open_prev_zt_high_ratio`、`open_prev_zt_low_ratio`、`open_prev_zt_yizi`、`open_prev_zt_he`、`open_prev_zt_now_mean`、`open_prev_zt_red_ratio`、`open_lb_n`、`open_lb_open_mean`、`open_mb_n`、`open_mb_open_mean`、`open_live_zt`、`open_live_zb`、`open_live_dt`、`open_live_zhaban_rate`、`open_live_max_board`、`open_pool_ok`、`open_plan_stage`、`open_plan_outlook`、`open_verdict`、`open_sh_chg`、`open_sz_chg`、`open_cyb_chg`；缺失（池不可用 / 无连板 / 无昨日日报 / 指数缺失）为 NULL；
+- 写入失败只打印告警，不影响报告与邮件；`--no-file` 时也写表。
+
+## 九、用法与定时任务
 
 ```bash
 python opening_sentiment.py                # 现在时点（缓存键=当前分钟）
@@ -88,7 +97,8 @@ python opening_sentiment.py --no-email --outdir reports
 python opening_sentiment.py --email-preview --outdir reports   # 只生成 .eml 预览
 ```
 
-- 主要参数：`--db`、`--date`、`--cache-dir`、`--no-cache`、`--delay 0.35`、`--retries 3`、`--outdir`、`--no-file`，以及邮件参数（`--email/--no-email/--email-preview/--to/--subject/--smtp-*/--mail-env`）。
-- 输出：`开盘情绪_<date>_<HHMM>.md`（+ 终端打印）。
-- 邮件：主题 `开盘情绪速报 <date> <HH:MM>：偏暖|偏冷|中性`；正文为报告的 Markdown→HTML + 纯文本（无附件）；默认 `.mail.env` 有凭据就自动发送。
-- 定时任务 `OpeningSentimentDaily`：`run_opening_daily.ps1` → `py opening_sentiment.py`；**每周一~周五 09:45 / 10:05 / 14:30** 三个触发器（去掉周六、周日），法定节假日自动跳过。
+- 主要参数：`--db`、`--date`、`--snapshot-time HH:MM`、`--cache-dir`、`--no-cache`、`--delay 0.35`、`--retries 3`、`--outdir`、`--store-dir`、`--no-file`，以及邮件参数（`--email/--no-email/--email-preview/--to/--subject/--smtp-*/--mail-env`）。
+- 缓存回放补历史：`--snapshot-time HH:MM` 需配合 `--date YYYY-MM-DD`，脚本按 `tx_quotes_<YYYYMMDD>_<HHMM>.json` / `em_pools_<YYYYMMDD>_<HHMM>.json` 读取该时点缓存重算（不联网，忽略 `--no-cache`）；缓存任一缺失即打印错误并退出（码 1）。报告时间标签、`snapshot_time` 与文件名用该时点（`开盘情绪_<date>_<HHMM>.md`），用于补写历史 `market_sentiment_daily` 的 `kind='open'` 行（如 `python opening_sentiment.py --date 2026-12-23 --snapshot-time 09:45 --no-file --no-email`）。缓存文件保留 7 天，更早的时点无法回放。
+- 输出：`开盘情绪_<date>_<HHMM>.md`（+ 终端打印）；数据湖 `market_sentiment_daily` 的 `kind='open'` 行（见第八节）。
+- 邮件：主题 `盘中情绪速报 <date> <HH:MM>：偏暖|偏冷|中性`（发件人显示名「盘中情绪助手」，正文标题同为 `盘中情绪速报`）；正文为报告的 Markdown→HTML + 纯文本（无附件）；默认 `.mail.env` 有凭据就自动发送。
+- 定时任务 `OpeningSentimentDaily`：`run_opening_daily.ps1` → `py opening_sentiment.py`；**每周一~周五 09:32 / 09:45 / 10:00 / 10:30 / 14:30** 五个触发器（去掉周六、周日），法定节假日自动跳过。

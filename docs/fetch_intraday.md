@@ -27,6 +27,8 @@
 1. 数据按交易日存储为本地 parquet 快照（默认 `intraday_lake/`，`--store-dir` 可改）：
    - `intraday_lake/limit_events/trade_date=YYYY-MM-DD.parquet`
    - `intraday_lake/minute_bars/trade_date=YYYY-MM-DD.parquet`
+   - `intraday_lake/screener_results/trade_date=YYYY-MM-DD.parquet`（由 `stock_screener.py` 写入选股列、本脚本回填当日表现列，见第七节）
+   - `intraday_lake/market_sentiment_daily/trade_date=YYYY-MM-DD.parquet`（由 `market_sentiment.py` 写入当日情绪面板行）
    - 同日重跑**幂等覆盖**当日文件；
 2. 把 `cnequity.duckdb` 里的占位视图替换为读取这些 parquet 的视图：
    ```sql
@@ -34,8 +36,14 @@
    SELECT * FROM read_parquet('F:/.../intraday_lake/limit_events/*.parquet', union_by_name = true);
    CREATE OR REPLACE VIEW minute_bars AS
    SELECT * FROM read_parquet('F:/.../intraday_lake/minute_bars/*.parquet', union_by_name = true);
+   CREATE OR REPLACE VIEW screener_results AS
+   SELECT * FROM read_parquet('F:/.../intraday_lake/screener_results/*.parquet', union_by_name = true);
+   CREATE OR REPLACE VIEW market_sentiment_daily AS
+   SELECT * FROM read_parquet('F:/.../intraday_lake/market_sentiment_daily/*.parquet', union_by_name = true);
    ```
+   - `ensure_lake_views` 默认遍历 `LAKE_TABLES` = 上述四张表（读取方脚本可传 `tables=` 只注册自己写的表）；
    - 只替换「WHERE false」占位视图或本脚本创建的视图；遇到其他定义会报错保护、不覆盖；已是实体表则跳过；
+   - `screener_results` / `market_sentiment_daily` 无占位视图，首次有快照后直接新建视图；
    - 若外部数据湖工具重建 duckdb 把视图重置回占位，下次运行脚本会自动重新注册（parquet 数据不丢）。
 
 ## 四、字段映射（limit_events）
@@ -73,13 +81,25 @@
   - `minute_YYYYMMDD.csv`：当日已抓的 1m 线，**每抓完一只即落盘**，中断可续跑、已缓存不重抓；`--force` 强制重抓。
 - 分钟线数据源策略 `--minute-source auto|eastmoney|sina`（默认 auto）：东财优先；东财连续失败 2 次则本批剩余直接走新浪兜底。
 
-## 七、节假日与交易日
+## 七、选股结果当日涨幅回填（`screener_results`）
+
+21:00 在三池与分钟线入库之后，回填当日（`iso`）选股结果的涨跌情况（`update_screener_performance`；`--skip-pools` / `--skip-minutes` 时同样执行）：
+
+1. 读 `screener_results` 中 `trade_date = iso` 的当日选股（`stock_screener.py` 07:00 写入）；视图为空/不存在时回退直读 `intraday_lake/screener_results/trade_date=<iso>.parquet`；无记录则跳过；
+2. 行情取 `daily_bars` 当日 `open/high/low/close/pre_close`（`pre_close` 缺失用上一交易日 close 兜底）→ `perf_open, perf_high, perf_low, perf_close, perf_pc, open_pct=(open/pc−1)×100, chg_pct=(close/pc−1)×100`；
+3. 状态取当日 `limit_events` 的 `limit_type`（涨停/炸板/跌停），无记录为「—」，无当日行情的个股为「停牌」；若当日 `limit_events` 无任何记录（历史日无三池快照 / 抓取失败）→ 回退用 `daily_bars` 按涨跌停价口径推导涨停/跌停/炸板（`limit_ratio`：主板 10%、创业板/科创板 20%、北交所 30%、ST 5%，新股上市 10 个自然日内不计）；
+4. 与选股列合并后写回 `intraday_lake/screener_results/trade_date=<iso>.parquet`（保留全部选股列，幂等覆盖），`perf_updated_at` 记录回填时间；
+5. 若数据湖 `daily_bars` 暂无 `iso` 当日行情（数据尚未入库）→ 打印警告、不改写快照（可稍后重跑 `fetch_intraday.py --date YYYYMMDD` 补回填）。
+
+日志输出回填汇总（有效只数、上涨/下跌/平盘、平均涨跌幅），并在末尾回读校验 `screener_results[iso]` 的行数与已回填只数。
+
+## 八、节假日与交易日
 
 - 未显式传 `--date` 时先查 `trading_calendar` 今天的 `is_trading`：`False` → 打印 `YYYY-MM-DD 非交易日（休市），跳过当日三池与分钟线抓取` 并退出（不请求、不写库）——与开盘速报的节假日跳过逻辑一致；
 - `--date` 显式指定时不做拦截（用于补历史数据）；`resolve_trade_date` 也会对非交易日回退最近交易日。
 - 入库前校验：若三池返回的 `qdate` 与请求日期不同，按 `qdate` 实际交易日入库并提示。
 
-## 八、用法与定时任务
+## 九、用法与定时任务
 
 ```bash
 python fetch_intraday.py                    # 默认今天（非交易日跳过）

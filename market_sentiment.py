@@ -10,10 +10,14 @@
   - 连板：连续涨停天数（streak）；
   - 大面股：日内最高价到收盘回撤 >= 10%；
   - 昨日涨停股今日平均涨幅（溢价，近似"连板指数"）：昨日涨停的股票今日涨跌幅均值；
-  - 各梯队晋级率：昨日 N 板 → 今日 (N+1) 板 的晋级比例。
+  - 各梯队晋级率：昨日 N 板 → 今日 (N+1) 板 的晋级比例；
+  - 当日选股表现：读取 CNE 数据湖 screener_results 表（trade_date=当日；名单由 07:00 stock_screener
+    写入，当日涨幅由 21:00 fetch_intraday 回填，未回填的行用当日 daily_bars 兜底），
+    统计全部入选股当日的开盘涨幅、涨跌幅、涨跌家数与涨停/跌停情况。
 
 情绪周期阶段：启动 / 发酵 / 高潮 / 分歧 / 退潮（规则判定见 classify_stage）。
-输出：情绪日报_<asof>.md、情绪面板_<asof>.csv（近 15 日面板），并打印日报。
+输出：情绪日报_<asof>.md、情绪面板_<asof>.csv（近 15 日面板）、数据湖 market_sentiment_daily
+（intraday_lake/market_sentiment_daily/trade_date=<asof>.parquet + duckdb 视图），并打印日报。
 
 用法：
   python market_sentiment.py
@@ -575,11 +579,266 @@ def status_promo(promo: float, base: float) -> str:
 
 
 # ----------------------------------------------------------------------------
+# 当日选股表现（读取 CNE 数据湖 screener_results 表：trade_date=asof 的选股结果及已回填的当日涨幅）
+# ----------------------------------------------------------------------------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+STORE_DEFAULT = os.path.join(SCRIPT_DIR, "intraday_lake")
+
+
+def load_screener_results(con, iso: str, store_dir: str | None = None):
+    """读取数据湖 screener_results 表中 trade_date=iso 的当日选股结果；
+    视图为空/不存在（可能被数据湖刷新重置）时回退直读 intraday_lake/screener_results/*.parquet。"""
+    try:
+        df = con.execute(
+            "select * from screener_results where trade_date = CAST(? AS DATE)", [iso]
+        ).fetchdf()
+        if len(df):
+            return df
+    except Exception:  # noqa: BLE001
+        pass
+    d = os.path.join(store_dir or STORE_DEFAULT, "screener_results")
+    if os.path.isdir(d) and any(f.endswith(".parquet") for f in os.listdir(d)):
+        try:
+            glob_p = os.path.join(d, "*.parquet").replace("\\", "/")
+            df = con.execute(
+                f"select * from read_parquet('{glob_p}', union_by_name = true) "
+                "where trade_date = CAST(? AS DATE)", [iso]
+            ).fetchdf()
+            if len(df):
+                return df
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _status_text(v) -> str:
+    if v is None:
+        return "—"
+    if not isinstance(v, str) and pd.isna(v):
+        return "—"
+    s = str(v).strip()
+    return s if s and s.lower() != "nan" else "—"
+
+
+def selection_performance(sel: pd.DataFrame, day: pd.DataFrame) -> dict:
+    """把 screener_results 的当日选股名单与 asof 行情对齐，给出全部入选股当日涨跌与汇总统计。
+    优先使用表中已回填的表现列（perf_close/open_pct/chg_pct/status）；为空的行用 day（daily_bars）兜底计算。"""
+    dmap = day.drop_duplicates("symbol").set_index("symbol")
+    has_perf_cols = "chg_pct" in sel.columns
+    rows: list[dict] = []
+    for _, r in sel.iterrows():
+        sym = str(r["symbol"])
+        base: dict = {"symbol": sym, "name": str(r.get("name") or sym), "missing": True}
+        for c in ("energy_grade", "energy_score", "score"):
+            if c in sel.columns and pd.notna(r[c]):
+                base[c] = r[c]
+        for c in ("hist7_count", "hist14_count"):
+            if c in sel.columns and pd.notna(r[c]):
+                base[c] = int(r[c])
+        perf_ok = (has_perf_cols and pd.notna(r.get("chg_pct"))
+                   and pd.notna(r.get("open_pct")) and pd.notna(r.get("perf_close")))
+        if perf_ok:
+            st = _status_text(r.get("status"))
+            base.update({
+                "missing": False,
+                "open": float(r["perf_open"]) if pd.notna(r.get("perf_open")) else float("nan"),
+                "close": float(r["perf_close"]),
+                "open_pct": float(r["open_pct"]),
+                "chg_pct": float(r["chg_pct"]),
+                "status": st,
+                "is_zt": st == "涨停",
+                "is_dt": st == "跌停",
+            })
+        elif sym in dmap.index:
+            q = dmap.loc[sym]
+            pc = float(q["pc"])
+            st = ("涨停" if bool(q["is_zt"]) else
+                  "跌停" if bool(q["is_dt"]) else
+                  "炸板" if bool(q["zhaban"]) else "—")
+            base.update({
+                "missing": False,
+                "open": float(q["open"]),
+                "close": float(q["close"]),
+                "open_pct": (float(q["open"]) / pc - 1.0) * 100.0,
+                "chg_pct": float(q["chg_pct"]),
+                "status": st,
+                "is_zt": bool(q["is_zt"]),
+                "is_dt": bool(q["is_dt"]),
+            })
+        rows.append(base)
+    per = pd.DataFrame(rows)
+    stats: dict = {"n": len(per), "n_valid": 0, "n_missing": 0}
+    valid = per[~per["missing"]] if len(per) else per
+    stats["n_valid"] = len(valid)
+    stats["n_missing"] = len(per) - len(valid)
+    if len(valid):
+        chg = valid["chg_pct"]
+        stats.update({
+            "up": int((chg > 0.005).sum()),
+            "down": int((chg < -0.005).sum()),
+            "flat": int((chg.abs() <= 0.005).sum()),
+            "avg": float(chg.mean()),
+            "median": float(chg.median()),
+            "max": float(chg.max()), "max_name": valid.loc[chg.idxmax(), "name"],
+            "min": float(chg.min()), "min_name": valid.loc[chg.idxmin(), "name"],
+            "zt": int(valid["is_zt"].sum()), "dt": int(valid["is_dt"].sum()),
+            "high_open": int((valid["open_pct"] > 0.005).sum()),
+            "low_open": int((valid["open_pct"] < -0.005).sum()),
+        })
+    return {"rows": per, "stats": stats}
+
+
+# ----------------------------------------------------------------------------
+# 数据湖 market_sentiment_daily：每日市场情绪入库（parquet 快照 + 视图，每日多行）
+#   - kind='open'  行：由 opening_sentiment.py 每次速报写一行（snapshot_time='HH:MM'，同日各时点都保留）
+#   - kind='close' 行：由本脚本写（每日一行，snapshot_time='close'）
+#   两方按 (kind, snapshot_time) 合并（upsert_sentiment_rows），互不覆盖。
+# ----------------------------------------------------------------------------
+SENTIMENT_OPEN_COLS = [
+    "open_tone", "open_tone_desc", "open_prev_trade_date", "open_prev_zt_n",
+    "open_prev_dt_n", "open_prev_max_lb", "open_prev_zt_open_mean",
+    "open_prev_zt_high", "open_prev_zt_low", "open_prev_zt_flat",
+    "open_prev_zt_high_ratio", "open_prev_zt_low_ratio", "open_prev_zt_yizi",
+    "open_prev_zt_he", "open_prev_zt_now_mean", "open_prev_zt_red_ratio",
+    "open_lb_n", "open_lb_open_mean", "open_mb_n", "open_mb_open_mean",
+    "open_live_zt", "open_live_zb", "open_live_dt", "open_live_zhaban_rate",
+    "open_live_max_board", "open_pool_ok", "open_plan_stage", "open_plan_outlook",
+    "open_verdict", "open_sh_chg", "open_sz_chg", "open_cyb_chg",
+]
+SENTIMENT_CLOSE_COLS = [
+    "amount_trillion", "zt_count", "dt_count", "zhaban_count", "zhaban_rate",
+    "big_mian", "max_board", "lianban_count", "premium_pct", "premium_win_pct",
+    "promotion_pct", "up_count", "down_count", "median_chg_pct", "score", "stage",
+    "tail_available", "tail_zhaban_rate", "tail_reseal_rate",
+]
+SENTIMENT_TABLE_COLS = (["trade_date", "kind", "snapshot_time"]
+                        + SENTIMENT_OPEN_COLS + SENTIMENT_CLOSE_COLS + ["created_at"])
+# 统一 schema 类型（跨日/跨写方的 parquet 文件 union_by_name 类型一致）
+SENTIMENT_TABLE_DTYPES = {
+    "kind": "string", "snapshot_time": "string",
+    "open_tone": "string", "open_tone_desc": "string", "open_prev_trade_date": "string",
+    "open_plan_stage": "string", "open_plan_outlook": "string", "open_verdict": "string",
+    "open_prev_zt_n": "Int64", "open_prev_dt_n": "Int64", "open_prev_max_lb": "Int64",
+    "open_prev_zt_high": "Int64", "open_prev_zt_low": "Int64", "open_prev_zt_flat": "Int64",
+    "open_prev_zt_yizi": "Int64", "open_prev_zt_he": "Int64",
+    "open_lb_n": "Int64", "open_mb_n": "Int64", "open_live_zt": "Int64",
+    "open_live_zb": "Int64", "open_live_dt": "Int64", "open_live_max_board": "Int64",
+    "open_pool_ok": "boolean",
+    "open_prev_zt_open_mean": "float64", "open_prev_zt_high_ratio": "float64",
+    "open_prev_zt_low_ratio": "float64", "open_prev_zt_now_mean": "float64",
+    "open_prev_zt_red_ratio": "float64", "open_lb_open_mean": "float64",
+    "open_mb_open_mean": "float64", "open_live_zhaban_rate": "float64",
+    "open_sh_chg": "float64", "open_sz_chg": "float64", "open_cyb_chg": "float64",
+    "amount_trillion": "float64", "zt_count": "Int64", "dt_count": "Int64",
+    "zhaban_count": "Int64", "zhaban_rate": "float64", "big_mian": "Int64",
+    "max_board": "Int64", "lianban_count": "Int64", "premium_pct": "float64",
+    "premium_win_pct": "float64", "promotion_pct": "float64", "up_count": "Int64",
+    "down_count": "Int64", "median_chg_pct": "float64", "score": "float64",
+    "stage": "string", "tail_available": "boolean",
+    "tail_zhaban_rate": "float64", "tail_reseal_rate": "float64",
+}
+
+
+def upsert_sentiment_rows(rows: list[dict], store_dir: str, iso: str) -> str | None:
+    """把若干行（每条须含 kind / snapshot_time）合并进数据湖 market_sentiment_daily 当日快照。
+
+    读已有 intraday_lake/market_sentiment_daily/trade_date=<iso>.parquet（旧文件无 kind /
+    snapshot_time 列 → 视作收盘行 'close'），按 (kind, snapshot_time) 去重（新行覆盖旧行，
+    其它快照行/另一类行保留），补齐统一列并按 SENTIMENT_TABLE_DTYPES 转型后幂等写回。
+    返回快照路径。
+    """
+    import fetch_intraday as fi
+    iso = str(iso)[:10]
+    path = os.path.join(store_dir, "market_sentiment_daily", f"trade_date={iso}.parquet")
+    cur = pd.DataFrame()
+    if os.path.exists(path):
+        try:
+            cur = pd.read_parquet(path)
+        except Exception:  # noqa: BLE001
+            cur = pd.DataFrame()
+    if len(cur):
+        if "kind" not in cur.columns:
+            cur["kind"] = "close"
+        else:
+            cur["kind"] = cur["kind"].fillna("close")
+        if "snapshot_time" not in cur.columns:
+            cur["snapshot_time"] = "close"
+        else:
+            cur["snapshot_time"] = cur["snapshot_time"].fillna("close")
+
+    new = pd.DataFrame(rows)
+    new["trade_date"] = pd.to_datetime(iso).date()
+    out = pd.concat([cur, new], ignore_index=True) if len(cur) else new
+    out = out.drop_duplicates(subset=["kind", "snapshot_time"], keep="last")
+    out = out.sort_values(["snapshot_time"]).reset_index(drop=True)
+    out["trade_date"] = pd.to_datetime(out["trade_date"]).dt.date
+    for c in SENTIMENT_TABLE_COLS:
+        if c not in out.columns:
+            out[c] = pd.NA
+    out = out[SENTIMENT_TABLE_COLS]
+    for c, dtp in SENTIMENT_TABLE_DTYPES.items():
+        if c not in out.columns:
+            continue
+        try:
+            # float64 不能直接 astype（全 NA 列为 pd.NA 对象会报错）→ 用 to_numeric 转 NaN
+            if dtp == "float64":
+                out[c] = pd.to_numeric(out[c], errors="coerce").astype("float64")
+            else:
+                out[c] = out[c].astype(dtp)
+        except Exception:  # noqa: BLE001
+            pass
+    return fi.save_table_snapshot(out, store_dir, "market_sentiment_daily", iso)
+
+
+def write_sentiment_daily(con, panel: pd.DataFrame, asof: str, db_path: str,
+                          store_dir: str) -> str | None:
+    """把 asof 当日的收盘情绪面板行写入数据湖 market_sentiment_daily（kind='close' 行）。
+
+    与开盘情绪（opening_sentiment.py 写 kind='open' 行）同表，按 (kind, snapshot_time)
+    合并，互不覆盖。注册视图需要读写连接 → 会先关闭传入的只读 con（之后不再使用）。
+    返回快照路径（无数据/失败返回 None）。
+    """
+    asof_str = str(asof)[:10]
+    row = panel[panel["date"].astype(str).str[:10] == asof_str]
+    if row.empty:
+        print(f"market_sentiment_daily：情绪面板无 {asof_str} 行，未写入")
+        return None
+    r0 = row.iloc[0]
+    rec: dict = {"kind": "close", "snapshot_time": "close"}
+    for c in SENTIMENT_CLOSE_COLS:
+        rec[c] = r0.get(c)
+    rec["created_at"] = pd.Timestamp.now(tz="Asia/Shanghai")
+
+    import fetch_intraday as fi
+    try:
+        path = upsert_sentiment_rows([rec], store_dir, asof_str)
+        print(f"收盘情绪已写入数据湖 market_sentiment_daily（trade_date={asof_str}，kind=close，"
+              f"阶段={r0.get('stage')}，温度={r0.get('score')}）：{path}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"写入 market_sentiment_daily 快照失败（忽略）：{exc!r}")
+        return None
+    try:
+        con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        con_rw = duckdb.connect(db_path)
+        try:
+            fi.ensure_lake_views(con_rw, store_dir, tables=("market_sentiment_daily",))
+        finally:
+            con_rw.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"market_sentiment_daily 视图注册失败（parquet 已保存，下次 fetch_intraday 会重试注册）：{exc!r}")
+    return path
+
+
+# ----------------------------------------------------------------------------
 # 报告
 # ----------------------------------------------------------------------------
 def build_report(asof: str, m: dict, prev_m: dict | None, metrics_hist: list[dict],
                  score: float, stage: str, reasons: list[str], prev_stage: str | None,
-                 base_promo: float, base_zt: float, df: pd.DataFrame) -> str:
+                 base_promo: float, base_zt: float, df: pd.DataFrame,
+                 selection_perf: dict | None = None) -> str:
     plan = next_day_plan(stage)
     L: list[str] = []
     L.append(f"# A股短线情绪日报 · {asof}")
@@ -726,14 +985,76 @@ def build_report(asof: str, m: dict, prev_m: dict | None, metrics_hist: list[dic
         L.append("- 资金风格：数据湖暂无板块资金流（分时口径）数据，请结合板块涨跌幅与成交额榜辅助判断资金是回流主线还是转向防御。")
         L.append("")
 
-    L.append("## 六、次日预案")
+    L.append("## 六、当日选股表现")
+    L.append("")
+    if selection_perf and selection_perf.get("rows") is not None and len(selection_perf["rows"]):
+        sp = selection_perf
+        st = sp["stats"]
+        per = sp["rows"]
+        sel_date_txt = sp.get("sel_date")
+        L.append(f"> 选股来源：CNE 数据湖 screener_results（trade_date {asof}"
+                 + (f"，选股数据日 {sel_date_txt}" if sel_date_txt else "")
+                 + f"，共 {st['n']} 只）")
+        L.append("")
+
+        def _f(r, c, fmt="{}"):
+            v = r.get(c)
+            return "—" if v is None or pd.isna(v) else fmt.format(v)
+
+        if st["n_valid"]:
+            up_pct = st["up"] / st["n_valid"] * 100
+            L.append(f"- **今日涨跌：上涨 {st['up']} 家 / 下跌 {st['down']} 家 / 平盘 {st['flat']} 家**"
+                     f"（上涨占比 {up_pct:.1f}%）；**平均涨跌幅 {st['avg']:+.2f}%**（中位 {st['median']:+.2f}%）；"
+                     f"涨停 {st['zt']} 家、跌停 {st['dt']} 家")
+            L.append(f"- 最强 **{st['max_name']} {st['max']:+.2f}%**；最弱 **{st['min_name']} {st['min']:+.2f}%**；"
+                     f"高开 {st['high_open']} 家 / 低开 {st['low_open']} 家")
+            all_med = m.get("median_chg", float("nan"))
+            if not pd.isna(all_med):
+                L.append(f"- 对比全市场：选股中位涨跌幅 {st['median']:+.2f}% vs 全市场中位涨跌幅 {all_med:+.2f}%"
+                         f"（超额 {st['median'] - all_med:+.2f} pct）")
+            if st["n_missing"]:
+                L.append(f"- 其中 {st['n_missing']} 只今日停牌/无行情，未计入统计")
+            L.append("")
+        else:
+            L.append("- 全部入选股今日停牌/无行情，无法统计")
+            L.append("")
+        has_energy = "energy_grade" in per.columns and per["energy_grade"].notna().any()
+        if has_energy:
+            L.append("| 代码 | 名称 | 近7日入选 | 近14日入选 | 能量评级 | 能量分 | 今开涨幅 | 今日涨跌幅 | 收盘 | 状态 |")
+            L.append("|---|---|---:|---:|---|---:|---:|---:|---:|---|")
+        else:
+            L.append("| 代码 | 名称 | 近7日入选 | 近14日入选 | 综合评分 | 今开涨幅 | 今日涨跌幅 | 收盘 | 状态 |")
+            L.append("|---|---|---:|---:|---:|---:|---:|---:|---|")
+        for _, r in per.iterrows():
+            h7 = _f(r, "hist7_count", "{:.0f}")
+            h14 = _f(r, "hist14_count", "{:.0f}")
+            if r["missing"]:
+                if has_energy:
+                    L.append(f"| {r['symbol']} | {r['name']} | {h7} | {h14} | {_f(r, 'energy_grade')} | "
+                             f"{_f(r, 'energy_score', '{:.1f}')} | — | — | — | 停牌/无数据 |")
+                else:
+                    L.append(f"| {r['symbol']} | {r['name']} | {h7} | {h14} | {_f(r, 'score', '{:.1f}')} | — | — | — | 停牌/无数据 |")
+                continue
+            if has_energy:
+                L.append(f"| {r['symbol']} | {r['name']} | {h7} | {h14} | {_f(r, 'energy_grade')} | "
+                         f"{_f(r, 'energy_score', '{:.1f}')} | {r['open_pct']:+.2f}% | {r['chg_pct']:+.2f}% | "
+                         f"{r['close']:.2f} | {r['status']} |")
+            else:
+                L.append(f"| {r['symbol']} | {r['name']} | {h7} | {h14} | {_f(r, 'score', '{:.1f}')} | "
+                         f"{r['open_pct']:+.2f}% | {r['chg_pct']:+.2f}% | {r['close']:.2f} | {r['status']} |")
+        L.append("")
+    else:
+        L.append(f"> CNE 数据湖 screener_results 无 {asof} 选股结果（或未入库），本项跳过。")
+        L.append("")
+
+    L.append("## 七、次日预案")
     L.append("")
     L.append(f"- **预判**：{plan['outlook']}")
     L.append(f"- **观察重点**：{plan['watch']}")
     L.append(f"- **操作策略**：{plan['action']}")
     L.append("")
 
-    L.append("## 七、近 10 日情绪面板")
+    L.append("## 八、近 10 日情绪面板")
     L.append("")
     L.append("| 日期 | 成交额(万亿) | 涨停 | 跌停 | 炸板率 | 最高板 | 连板数 | 昨涨停溢价 | 晋级率 | 大面股 | 温度分 | 阶段 |")
     L.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
@@ -929,6 +1250,8 @@ def main() -> int:
     ap.add_argument("--asof", default=None, help="YYYY-MM-DD；默认数据湖最新交易日")
     ap.add_argument("--days", type=int, default=45, help="加载多少个交易日用于连板/基线计算")
     ap.add_argument("--outdir", default=".", help="输出目录")
+    ap.add_argument("--store-dir", default=STORE_DEFAULT,
+                    help="数据湖 parquet 存储目录（默认脚本目录 intraday_lake；market_sentiment_daily 快照写入其中）")
     ap.add_argument("--email", action="store_true",
                     help="强制发送邮件；未配置凭据时报错（默认：.mail.env 已配置凭据时自动发送）")
     ap.add_argument("--no-email", action="store_true", help="不发送邮件")
@@ -1035,8 +1358,27 @@ def main() -> int:
         if mm["date"] in hist_by_date and "stage" in mm:
             hist_by_date[mm["date"]]["stage"] = mm["stage"]
 
+    # 当日选股表现：读取 CNE 数据湖 screener_results（trade_date=当日）：名单由 07:00 stock_screener 写入，
+    # 当日涨幅由 21:00 fetch_intraday 回填；未回填的行用当日 daily_bars 兜底计算
+    selection_perf = None
+    try:
+        sel = load_screener_results(con, str(latest_ts.date()))
+        if sel is not None and len(sel):
+            selection_perf = selection_performance(sel, day_by_date[latest_ts])
+            if "sel_date" in sel.columns and pd.notna(sel["sel_date"].iloc[0]):
+                selection_perf["sel_date"] = str(pd.to_datetime(sel["sel_date"].iloc[0]).date())
+            _st = selection_perf["stats"]
+            print(f"当日选股表现：screener_results[trade_date={latest_ts.date()}] 共 {_st['n']} 只，"
+                  + (f"上涨 {_st['up']} / 下跌 {_st['down']} / 平盘 {_st['flat']}，平均 {_st['avg']:+.2f}%"
+                     if _st["n_valid"] else "今日无有效行情"))
+        else:
+            print(f"当日选股表现：screener_results 无 {latest_ts.date()} 选股结果（或未入库），本项跳过")
+    except Exception as exc:  # noqa: BLE001
+        print(f"当日选股表现读取失败（跳过本项）：{exc!r}")
+        selection_perf = None
+
     report = build_report(latest, today, prev_m, hist, score, stage, reasons,
-                          prev_stage, base_promo, base_zt, df)
+                          prev_stage, base_promo, base_zt, df, selection_perf=selection_perf)
     os.makedirs(args.outdir, exist_ok=True)
     md_path = os.path.join(args.outdir, f"情绪日报_{latest}.md")
     with open(md_path, "w", encoding="utf-8") as f:
@@ -1062,6 +1404,12 @@ def main() -> int:
     } for x in hist])
     csv_path = os.path.join(args.outdir, f"情绪面板_{latest}.csv")
     panel.to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+    # 每日市场情绪数据写入 CNE 数据湖 market_sentiment_daily（trade_date=asof）
+    try:
+        write_sentiment_daily(con, panel, latest, args.db, args.store_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"写入 market_sentiment_daily 失败（忽略）：{exc!r}")
 
     print(report)
     print(f"\n已写：\n  {md_path}\n  {csv_path}")

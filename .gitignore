@@ -1,5 +1,6 @@
 # 本地配置与凭据
 .mail.env
+.em.env
 
 # 运行缓存 / 数据 / 日志 / 输出产物
 _cache_intraday/

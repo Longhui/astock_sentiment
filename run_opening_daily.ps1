@@ -1,4 +1,4 @@
-﻿# 开盘情绪速报定时运行（09:30 / 09:45 / 10:05）：拉取实时行情 → 生成速报 → 发送邮件
+﻿# 盘中情绪速报定时运行（09:32 / 09:45 / 10:00 / 10:30 / 14:30）：拉取实时行情 → 生成速报 → 发送邮件
 # 由 Windows 计划任务 OpeningSentimentDaily 调用
 $ErrorActionPreference = "Continue"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
